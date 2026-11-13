@@ -60,6 +60,7 @@
   <nav><a href="/">Trucks</a><a href="/lots.html" class="on" data-i18n="nav.lots">Lots &amp; owners</a><a href="/cmr.html" data-i18n="nav.cmr">CMR register</a><a href="/log.html" data-i18n="nav.log">Truck log</a></nav>
   <div class="spacer"></div>
 </header>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 <main class="lots-main">
   <div id="warnings"></div>
 
@@ -175,6 +176,15 @@
     </tr>`;
   }
 
+  // S61: saving an answer here puts the trucks that waited for it back in line — say which.
+  function refiling(r) {
+    if (!r || !(r.requeued || []).length) return;
+    const el = document.getElementById('toast');
+    el.className = 'toast show ok';
+    el.textContent = t('Filing again: {plates}', { plates: r.requeued.join(', ') });
+    setTimeout(() => el.classList.remove('show'), 10000);
+  }
+
   async function load() {
     data = await (await fetch('/lots/data')).json();
     document.getElementById('warnings').innerHTML = (data.warnings || []).map(w => `<div class="warn">${esc(w)}</div>`).join('');
@@ -215,7 +225,7 @@
       e.target.disabled = true;
       const r = await post('/lots/confirm', { lots });
       if (r.error) { status.textContent = t(r.error); status.className = 'hint vessel-status err'; e.target.disabled = false; return; }
-      await load();
+      await load(); refiling(r);
     } else if (e.target.matches('button.forget')) {
       const lot = e.target.closest('tr').dataset.lot;
       if (!confirm(t('Remove lot {lot} from the list? A later PRK run or search adds it back if it is still in KIPIS.', { lot }))) return;
@@ -236,14 +246,14 @@
       receiverCountry: tr.querySelector('input.country').value,
     });
     if (r.error) { status.textContent = t(r.error); status.className = 'hint company-status err'; return; }
-    await load();
+    await load(); refiling(r);
   });
 
   // Our own releases: the vessel (changing it saves it), remove, add by hand.
   document.getElementById('releases').addEventListener('change', async e => {
     if (!e.target.matches('select.rel-vessel')) return;
-    await post('/releases/save', { nr: e.target.dataset.nr, vessel: e.target.value });
-    await load();
+    const r = await post('/releases/save', { nr: e.target.dataset.nr, vessel: e.target.value });
+    await load(); refiling(r);
   });
   document.getElementById('releases').addEventListener('click', async e => {
     if (!e.target.matches('button.rel-remove')) return;
@@ -258,7 +268,7 @@
     if (r.error) { status.className = 'hint err'; status.textContent = t(r.error); return; }
     status.className = 'hint ok'; status.textContent = t('Release {nr} added.', { nr: r.release.nr });
     ['relNr', 'relBuyer', 'relProduct', 'relQty'].forEach(id => { document.getElementById(id).value = ''; });
-    await load();
+    await load(); refiling(r);
   });
 
   document.getElementById('scanBtn').addEventListener('click', async () => {

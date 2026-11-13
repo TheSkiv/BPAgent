@@ -1170,6 +1170,27 @@ Send and the KIPIS MFA code.
   transport row MML745/SN217, Ruošiamas; Instrukcijos ("KRAUNASI 40 …"), payer, both countries
   and both "automatiškai" ticks unchanged. Order, Excel row and history agree; `plateAmend`
   cleared. Not yet seen live: a correction from an email reply.
+- [x] **S60. No session data in the logs — 2026-11-13.** A KIPIS session-probe timeout on
+  2026-11-12 wrote Playwright's "Call log" to `server.err`, request headers and session cookie
+  included (SECURITY.md: never log a secret). Now `src/core/logScrub.js`, installed first thing in
+  `server.js`, passes everything the console prints through `scrub()`: the value of any cookie /
+  set-cookie / authorization header line, JSESSIONID / Keycloak / token values and Bearer strings
+  become `<removed>`. The probe logs only the first line of its error (`shortMessage`). Tested on
+  made-up values (7 checks). The old line in `server.err` was redacted; `server.log` held none.
+  That cookie belonged to a session that has since ended — logging out of KIPIS once makes sure.
+- [x] **S61. Answering a lot / release question files every truck that waited for it —
+  2026-11-13.** All 12 stops of 2026-11-12 were "lot choice — owner not confirmed" (7) or "order
+  source — no release / who it buys from" (5); two lots stopped two trucks each, and each truck
+  needed its own Try again after the answer. Now `requeueLotStops` (`server.js`) runs when a lot's
+  owner is confirmed (truck card or Lots page), a company's settings are saved, or a release is
+  saved / gets its vessel: every `failed` truck of today whose last note is such a stop — no PRK,
+  not failed after Saugoti — goes back to `ready` and a round starts (30 s operator wait). One
+  still unanswered stops again with its reason. The truck card's Try again → confirm no longer
+  runs RUN PRK itself; both pages say which trucks are being filed again. Also: a truck blocked
+  in a manual RUN PRK now records its failure kind, so fixes re-queue it. The confirmation itself
+  stays a person's click. Checked on a throwaway day file (5 cases + repeat call). Not yet seen
+  live. **Open (owner's decision):** confirm an owner without a click when the weight match
+  leaves one suggestion.
 - [x] **S48. "DAP is almost never caught as cargo" — 2026-11-12 (owner).** Checked: the UHB
   "Release 291568 DAP" email (126477) extracts DAP + BULK for all 4 trucks, alone and in its real
   batch (126466–126470, twice); every DAP order's Excel row says DAP/BULK (the 2026-11-12 ones

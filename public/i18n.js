@@ -71,6 +71,8 @@
     'Saving…': 'Išsaugoma…',
     'Saved': 'Išsaugota',
     ' Filing it again now.': ' Dabar pildoma iš naujo.',
+    'Owner confirmed — filing again: {plates}': 'Savininkas patvirtintas — pildoma iš naujo: {plates}',
+    'Filing again: {plates}': 'Pildoma iš naujo: {plates}',
     'Not saved — order not found.': 'Neišsaugota — užsakymas nerastas.',
 
     // ── Dispatch dialog ──

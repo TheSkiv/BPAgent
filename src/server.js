@@ -1,4 +1,5 @@
 require('dotenv').config();
+require('./core/logScrub').install();   // before anything can log: no cookies / tokens in the logs
 const express       = require('express');
 const path          = require('path');
 const { openKipis, getPage, probeSession, sessionStatus } = require('./core/browser');
@@ -167,7 +168,10 @@ app.post('/run-prk', async (req, res) => {
     } else if (result.existingPrk) {
       recordExistingPrk(tracked, value, result.existingPrk);
     } else if (result.blocked) {
-      if (tracked) orderStore.setState(tracked.id, 'failed', { actor: 'kipis', detail: `not saved — ${result.blocked}; form left open in KIPIS for review` });
+      if (tracked) {
+        orderStore.setState(tracked.id, 'failed', { actor: 'kipis', detail: `not saved — ${result.blocked}; form left open in KIPIS for review` });
+        orderStore.markFailure(tracked.id, 'data');
+      }
       console.log(`run-prk stopped before Saugoti: ${result.blocked}`);
     } else {
       if (tracked) orderStore.setState(tracked.id, 'drafted', { actor: 'kipis', detail: 'form filled, not saved (dry run)' });
@@ -810,6 +814,27 @@ function retryStopped() {
   }
 }
 
+// S61: trucks that stopped on a lot / release question ("lot choice — owner not confirmed …",
+// "order source — … set it on the Lots page") go back in line as soon as the operator answers it
+// — on the truck card or the Lots page — and a round starts. Every truck the answer may unblock,
+// not only the one clicked; one that is still not answered stops again with its reason.
+// Never a truck with a PRK or one that failed after Saugoti (orderStore.requeue).
+const LOT_STOP = /not saved — (lot choice|order source) — /;
+function requeueLotStops(what) {
+  const back = [];
+  for (const o of orderStore.listOrders()) {
+    if (o.state !== 'failed' || o.docs?.PRK?.number) continue;
+    if (!LOT_STOP.test((o.history || []).slice(-1)[0]?.detail || '')) continue;
+    if (!o.lastFailure) orderStore.markFailure(o.id, 'data');   // stopped before failures were recorded
+    if (orderStore.requeue(o.id, { actor: 'operator', detail: `${what} — filing again` })) back.push(o.plate);
+  }
+  if (back.length) {
+    console.log(`Lots: ${what} — back in line: ${back.join(', ')}`);
+    setTimeout(() => autoRound('lot settings changed', OPERATOR_ACTION_QUIET_MS).catch(err => console.error('Auto round:', err.message)), 1000);
+  }
+  return back;
+}
+
 // One automatic round: file what is ready, then see what the operator has submitted.
 async function autoRound(reason, quietMs) {
   retryStopped();
@@ -1375,7 +1400,7 @@ app.get('/lots/data', async (req, res) => {
 app.post('/lots/confirm', (req, res) => {
   try {
     lotRegistry.confirmLots(Array.isArray(req.body?.lots) ? req.body.lots : []);
-    res.json({ status: 'ok' });
+    res.json({ status: 'ok', requeued: requeueLotStops('lot owner confirmed') });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -1384,7 +1409,8 @@ app.post('/lots/confirm', (req, res) => {
 app.post('/lots/company', (req, res) => {
   try {
     const { company, buyer, seller, selfLoader, receiverCountry } = req.body || {};
-    res.json({ status: 'ok', setting: owners.setCompany(company, { buyer, seller, selfLoader, receiverCountry }) });
+    const setting = owners.setCompany(company, { buyer, seller, selfLoader, receiverCountry });
+    res.json({ status: 'ok', setting, requeued: requeueLotStops('company settings saved') });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -1399,7 +1425,7 @@ app.post('/releases/save', (req, res) => {
       quantityKg: b.quantityT !== undefined && b.quantityT !== '' ? Number(String(b.quantityT).replace(',', '.')) * 1000 : undefined,
       bulk: b.bulk, vessel: b.vessel,
     });
-    res.json({ status: 'ok', release: r });
+    res.json({ status: 'ok', release: r, requeued: requeueLotStops('release saved') });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

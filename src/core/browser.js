@@ -114,7 +114,8 @@ async function probeSession() {
     if (/\/auth\/realms\//.test(url)) return noteSession('login');
     return noteSession(res.ok() ? 'main' : 'error');
   } catch (err) {
-    console.warn(`KIPIS session probe failed: ${err.message}`);
+    // Not err.message: Playwright's call log lists the request headers, the session cookie included.
+    console.warn(`KIPIS session probe failed: ${require('./logScrub').shortMessage(err)}`);
     return noteSession('error');
   }
 }

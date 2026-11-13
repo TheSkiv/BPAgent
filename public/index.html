@@ -851,6 +851,12 @@
         const r = await postJson('/lots/confirm', { lots: found.map(l => ({ lot: l.lot, owner: l.owner || l.suggested, priority: l.priority ?? '' })) });
         if (r.error) return toast('err', t(r.error));
         loadLots();
+        // S61: the confirmation itself puts every truck stopped on these lots back in line.
+        if ((r.requeued || []).length) {
+          toast('ok', t('Owner confirmed — filing again: {plates}', { plates: r.requeued.join(', ') }));
+          loadPipeline(); setTimeout(loadPipeline, 15000); setTimeout(loadPipeline, 60000);
+          return;
+        }
       }
       return runPrk(o.plate, btn);
     }
