@@ -256,6 +256,7 @@ app.get('/pipeline', (req, res) => {
       createdAt: o.createdAt || '',
       lastFailure: o.lastFailure || null,
       plateAmend: o.plateAmend || null,   // S59: a PRK draft waiting for / failing its plate correction
+      weightAmend: o.weightAmend || null, // S62: the same for a corrected weight
       carried: orderStore.dateOf(o.id) === yesterday,
       vessel: o.loadsFrom?.vessel || '',
       // The last thing that happened to the order — the dashboard shows it as the reason a truck
@@ -931,6 +932,7 @@ async function shiftTick() {
     }
     await prepareDispatches();
     await processPlateAmends();   // S59: a draft whose plates changed while KIPIS was busy
+    await processWeightAmends();  // S62: a draft whose weight changed while KIPIS was busy
   } catch (err) {
     console.error('Shift tick:', err.message);
   } finally {
@@ -1775,7 +1777,53 @@ async function processPlateAmends({ only = null, quietMs = OPERATOR_QUIET_MS } =
   return out;
 }
 
-app.post('/set-cargo', (req, res) => {
+// S62: PRK drafts whose truck got another weight (order.weightAmend without an error) are
+// corrected in KIPIS — our own Ruošiamas drafts only, opened from the Ruošiamas list; the weight
+// is worked out again from the order at that moment. Same shape as processPlateAmends.
+async function processWeightAmends({ only = null, quietMs = OPERATOR_QUIET_MS } = {}) {
+  const todo = [...orderStore.listOrders(), ...orderStore.listOrders(orderStore.daysAgo(1))]
+    .filter(o => o.weightAmend && !o.weightAmend.error && (!only || o.id === only));
+  if (!todo.length) return [];
+  const blocked = await autoBlocked(quietMs);
+  if (blocked) {
+    console.log(`PRK weight correction waits: ${todo.map(o => `${o.plate} ${o.weightAmend.prk}`).join(', ')} — ${blocked}`);
+    return [{ id: todo[0].id, waiting: blocked }];
+  }
+  isRunning = true;
+  const out = [];
+  try {
+    const page = getPage();
+    const { setDraftWeight, draftWeights } = require('../KIPIS_skills/PRK/navigateToCargo');
+    for (const o of todo) {
+      const n = o.weightAmend.prk;
+      try {
+        if (o.docs?.PRK?.number !== n || !/^ruošiamas/i.test(o.docs.PRK.status || '')) throw new Error(`the truck's PRK is now ${o.docs?.PRK?.number || 'none'} (${o.docs?.PRK?.status || '-'}) — not ${n} Ruošiamas`);
+        const w = draftWeights(o);
+        if (!w) throw new Error('the order has no weight');
+        const r = await withAutomation(page, async () => {
+          const header = await prkDelete.openFromDraftList(page, n);
+          if (!header || header.number !== n || !/^ruošiamas/i.test(header.status || '')) throw new Error(`${n} did not open as a Ruošiamas draft from the list`);
+          return setDraftWeight(page, n, w);
+        });
+        const now = `gross ${w.total} kg${w.bagged ? `, ${w.bags} bags` : ''}`;
+        const detail = r.unchanged ? `PRK ${n} already carries ${now}` : `PRK ${n} weight corrected in KIPIS: gross ${r.before.total} kg${w.bagged ? `, ${r.before.bags || 0} bags` : ''} → ${now} (saved, Ruošiamas)`;
+        orderStore.weightAmendResult(o.id, { ok: true, detail, grossKg: w.total });
+        console.log(detail);
+        out.push({ id: o.id, plate: o.plate, prk: n, ok: true, detail });
+      } catch (err) {
+        const detail = `PRK ${n} weight NOT corrected in KIPIS (${o.plate}): ${require('./core/logScrub').shortMessage(err)}`;
+        orderStore.weightAmendResult(o.id, { ok: false, detail });
+        console.error(detail);
+        out.push({ id: o.id, plate: o.plate, prk: n, ok: false, detail });
+      }
+    }
+  } finally {
+    isRunning = false;
+  }
+  return out;
+}
+
+app.post('/set-cargo', async (req, res) => {
   const { plate, id, cargo, weight, bulk, grossWeight } = req.body;
   if (!plate) return res.status(400).json({ error: 'Missing plate' });
   if (cargo === undefined && weight === undefined && typeof bulk !== 'boolean' && grossWeight === undefined) {
@@ -1808,7 +1856,19 @@ app.post('/set-cargo', (req, res) => {
     // no second click. Never one that failed after Saugoti or already has a PRK.
     const requeued = !!(updated && id && orderStore.requeue(id, { actor: 'operator', detail: 'order fixed — filing again' }));
     if (requeued) setTimeout(() => autoRound('order fixed', OPERATOR_ACTION_QUIET_MS).catch(err => console.error('Auto round:', err.message)), 1000);
-    res.json({ status: updated ? 'ok' : 'not_found', cargo: resolvedCargo, vessel: resolvedVessel, requeued });
+    // S62: the truck already has a PRK and the weight it was saved with is no longer the order's
+    // — our own Ruošiamas draft is corrected in KIPIS now (the operator waits for the result).
+    let amend = null;
+    const after = updated && id ? orderStore.getOrder(String(id)) : null;
+    if (after?.docs?.PRK?.number && after.loadsFrom?.grossKg && (weight !== undefined || grossWeight !== undefined || cargo !== undefined)) {
+      const w = require('../KIPIS_skills/PRK/navigateToCargo').draftWeights(after);
+      if (w && w.total !== Number(after.loadsFrom.grossKg)) {
+        const m = orderStore.markWeightAmend(after.id, w.total);
+        if (m.error) amend = { ok: false, detail: m.error };
+        else if (m.needsAmend) amend = (await processWeightAmends({ only: after.id, quietMs: OPERATOR_ACTION_QUIET_MS }))[0] || null;
+      }
+    }
+    res.json({ status: updated ? 'ok' : 'not_found', cargo: resolvedCargo, vessel: resolvedVessel, requeued, amend });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

@@ -1191,6 +1191,34 @@ Send and the KIPIS MFA code.
   stays a person's click. Checked on a throwaway day file (5 cases + repeat call). Not yet seen
   live. **Open (owner's decision):** confirm an owner without a click when the weight match
   leaves one suggestion.
+- [x] **S62. A corrected weight corrects the PRK draft in KIPIS — 2026-11-16 (owner: "after manual
+  input of 24000 kg it didn't automatically amend the weight. It should").** Saving the truck
+  window only changed the order and the Excel row; a draft already saved kept its weight. Now
+  `POST /set-cargo` compares what the draft was saved with (`loadsFrom.grossKg`) with the order's
+  weight worked out as filing does (`navigateToCargo.draftWeights`: bags = net / bag size, gross =
+  the entered gross or net + 1 kg per bag; bulk = no bags). Different, and the PRK is PortSystem's
+  own Ruošiamas draft → `orderStore.markWeightAmend` and `processWeightAmends` (at once; else on
+  every shift tick, as for plates, S59): the draft is opened from the Ruošiamas list and
+  `setDraftWeight` changes the Kroviniai row's Svoris bruto and Vietų skaičius and the bag count
+  in the Instrukcijos loading line (other lines kept), reads them back, presses the document's
+  Saugoti, checks it is the same Ruošiamas draft and reads both tabs again. Any doubt stops before
+  Saugoti; the error shows on the truck. A submitted PRK or one a person made is refused with
+  "change the weight in KIPIS by hand" (Rule 8). The truck card shows "correcting PRK … in
+  KIPIS…"; Save shows the result. **Live 2026-11-16:** NUA522//ZG643 261116-001691-PRK and
+  MUH662//GE619 261116-001780-PRK, each gross 601 kg / 1 bag → 24 040 kg / 40 bags, saved,
+  Ruošiamas (read back by the run). Not changed by this: the cargo line's packaging (already
+  "43, Krepšys"), a bulk ↔ bagged switch (delete the draft and file again).
+- [x] **S63. A bag size is not the truck's weight — 2026-11-16 (owner: "it identified it as 1 bag,
+  600 kg. Which is incorrect").** Scandagra's order table reads "NPK(S) 10-13-25 (9)+Mg+Bor (YARA,
+  FI), 600 kg" / "24" / address; the model returned 600 kg for NUA522 and MUH662 despite the
+  prompt, and both were filed as 1 bag, 601 kg. Now, after extraction (`gmailRoute`), a bagged
+  truck read with ≤ 1 500 kg is a misread: with one truck in the email its weight is taken from
+  the text without the model — a written weight (`extractWeight`), else a bare number of tonnes on
+  its own line (`emailExtract.bareTonnesKg`, 1–45, only when every such line agrees); otherwise the
+  weight is left empty, so the truck stops with "no weight" instead of being filed wrong. The
+  prompt also names this layout. Checked on both emails (24 000 kg) and across the 727 cached
+  emails (the bare-number rule speaks in 95, agreeing with the written weight where there is one).
+  Not yet seen on a new email.
 - [x] **S48. "DAP is almost never caught as cargo" — 2026-11-12 (owner).** Checked: the UHB
   "Release 291568 DAP" email (126477) extracts DAP + BULK for all 4 trucks, alone and in its real
   batch (126466–126470, twice); every DAP order's Excel row says DAP/BULK (the 2026-11-12 ones

@@ -857,4 +857,79 @@ async function setTransportPlates(page, number, newPlate) {
   return { number, before, after: final };
 }
 
-module.exports = { navigateToCargo, getInstructions, findRowByPlate, searchLots, isOurStorage, isRecentDoc, getBagKg, confirmSaved, setBagPackaging, amendDraft, setTransportPlates, kipisPlate };
+// S62 (owner, 2026-11-16): "after manual input of 24000 kg it didn't automatically amend the
+// weight. It should." What a draft's weight is made of, from the order as it stands now — the same
+// arithmetic as filing: bagged = net / bag size bags, gross = the operator's gross or net + 1 kg
+// per bag; bulk = no bags, gross = the operator's gross or the net.
+function draftWeights(order) {
+  const weight = Number(String(order.weight ?? '').replace(/[\s,]/g, '')) || 0;
+  const gross  = Number(String(order.grossWeight ?? '').replace(/[\s,]/g, '')) || 0;
+  if (!(weight > 0)) return null;
+  if (order.bulk) return { bagged: false, weight, bags: 0, total: gross || weight };
+  const bagKg = getBagKg(order.cargo);
+  const bags  = Math.round(weight / bagKg);
+  return { bagged: true, weight, bagKg, bags, total: gross || weight + bags };
+}
+
+// Corrects the weight on OUR saved Ruošiamas draft (RULES.md Rule 8). The page must already show
+// it (opened from the Ruošiamas list). Changes exactly what filing typed from the weight: the
+// Kroviniai row's Svoris bruto and (bagged) Vietų skaičius, and the bag count in the Instrukcijos
+// loading line — every other line of the text is kept. Each value is read back before the
+// document's Saugoti; any doubt throws first, leaving the draft as it was saved. After Saugoti the
+// draft must still be the same number, Ruošiamas, and show the new values.
+async function setDraftWeight(page, number, { total, bags, bagged }) {
+  if (!(total > 0) || (bagged && !(bags > 0))) throw new Error(`no usable weight to put on ${number} (gross ${total}, bags ${bags})`);
+  const instrField = page.locator('[id$=":prkr_info:instrukcijos"]');
+  const openTab = async re => {
+    const tab = page.locator('a:visible', { hasText: re }).first();
+    if (!await tab.count()) throw new Error(`tab ${re} is not on the PRK page`);
+    await tab.click();
+    await page.waitForLoadState('networkidle');
+  };
+  const rowInputs = page.locator('input[type="text"][name*="prkr_kroviniai"][name*=":0:"], input[type="number"][name*="prkr_kroviniai"][name*=":0:"]');
+  const num = async loc => Number(String(await loc.inputValue()).replace(/[\s,]/g, '')) || 0;
+
+  // Informacija: the loading line's bag count.
+  await instrField.waitFor({ state: 'visible', timeout: 15000 });
+  const instrBefore = await instrField.inputValue();
+  const instrWant   = bagged ? composeBagInstructions([instrBefore], bags) : instrBefore;
+  if (bagged && instrWant !== instrBefore) await instrField.fill(instrWant);
+
+  // Kroviniai: gross weight and number of places.
+  await openTab(/^\s*Kroviniai\s*$/);
+  await rowInputs.first().waitFor({ state: 'visible', timeout: 15000 });
+  if (await page.locator('input[name*="prkr_kroviniai"][name*=":1:"]').count()) throw new Error(`${number} has more than one cargo line — not changed automatically`);
+  const before = { total: await num(rowInputs.nth(0)), bags: await num(rowInputs.nth(2)) };
+  console.log(`Weight on ${number} before: gross ${before.total}, places ${before.bags || '(empty)'} → gross ${total}${bagged ? `, places ${bags}` : ''}`);
+  if (before.total === total && (!bagged || before.bags === bags) && instrWant === instrBefore) return { number, before, after: before, unchanged: true };
+  await rowInputs.nth(0).fill(String(total));
+  if (bagged) await rowInputs.nth(2).fill(String(bags));
+  const rowChecks = () => readBackIssues([
+    { field: 'Svoris bruto, kg', locator: rowInputs.nth(0), expected: total, kind: 'number' },
+    ...(bagged ? [{ field: 'Vietų skaičius', locator: rowInputs.nth(2), expected: bags, kind: 'number' }] : []),
+  ]);
+  const show = issues => issues.map(i => `${i.field} expected "${i.expected}", found "${i.found}"`).join('; ');
+  let issues = await rowChecks();
+  if (issues.length) throw new Error(`before saving: ${show(issues)} — the draft is not saved`);
+
+  console.log(`Saving ${number} (document Saugoti)...`);
+  const docSave = page.locator('input[type="submit"][value="Saugoti"]:visible').last();
+  await docSave.scrollIntoViewIfNeeded();
+  await docSave.click();
+  await page.waitForLoadState('networkidle');
+  const saved = await confirmSaved(page);
+  if (saved.number !== number) throw new Error(`after saving KIPIS shows ${saved.number}, not ${number}`);
+
+  // Read both tabs again from the saved document.
+  if (!await rowInputs.first().isVisible().catch(() => false)) await openTab(/^\s*Kroviniai\s*$/);
+  await rowInputs.first().waitFor({ state: 'visible', timeout: 15000 });
+  issues = await rowChecks();
+  await openTab(/^\s*Informacija\s*$/);
+  await instrField.waitFor({ state: 'visible', timeout: 15000 });
+  issues.push(...await readBackIssues([{ field: 'Instrukcijos', locator: instrField, expected: instrWant }]));
+  if (issues.length) throw new Error(`after saving, ${number} shows: ${show(issues)}`);
+  console.log(`Weight on ${number} is now gross ${total}${bagged ? `, ${bags} places` : ''} (saved, ${saved.status})`);
+  return { number, before, after: { total, bags: bagged ? bags : 0 } };
+}
+
+module.exports = { navigateToCargo, getInstructions, findRowByPlate, searchLots, isOurStorage, isRecentDoc, getBagKg, confirmSaved, setBagPackaging, amendDraft, setTransportPlates, kipisPlate, draftWeights, setDraftWeight };

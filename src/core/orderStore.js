@@ -159,6 +159,42 @@ function changePlate(id, input, { actor = 'operator' } = {}) {
   return { order, old, needsAmend };
 }
 
+// S62: the order's weight no longer matches what its PRK draft was saved with (`grossKg` is what
+// the draft should carry). Only PortSystem's own Ruošiamas draft is corrected by the machine.
+// Returns { order, needsAmend } or { error } (a submitted PRK / one a person made — by hand).
+function markWeightAmend(id, grossKg) {
+  const date  = dateOf(id);
+  const db    = load(date);
+  const order = db.orders.find(o => o.id === id);
+  if (!order) return { error: 'Order not found' };
+  const prk = order.docs?.PRK;
+  if (!prk?.number || /ištrintas|anuliuotas/i.test(prk.status || '')) return { order, needsAmend: false };
+  const ours = (order.history || []).some(h => /PRK draft saved/.test(h.detail || '') && (h.detail || '').includes(prk.number));
+  if (!ours || !/^ruošiamas/i.test(prk.status || '')) {
+    return { error: `PRK ${prk.number} (${prk.status || '?'}${ours ? '' : ', made by a person'}) was not changed — only PortSystem's own Ruošiamas draft can be corrected automatically; change the weight in KIPIS by hand` };
+  }
+  order.weightAmend = { prk: prk.number, grossKg, since: new Date().toISOString() };
+  logHistory(order, 'operator', 'fields', `weight changed — PRK ${prk.number} to be corrected in KIPIS (gross ${grossKg} kg)`);
+  save(db, date);
+  return { order, needsAmend: true };
+}
+
+// S62: the outcome. ok → the mark goes and the order remembers the gross now on the draft (the
+// release arithmetic, A7, counts it); error → kept and shown, not repeated by itself.
+function weightAmendResult(id, { ok, detail, grossKg }) {
+  const date  = dateOf(id);
+  const db    = load(date);
+  const order = db.orders.find(o => o.id === id);
+  if (!order) return null;
+  if (ok) {
+    delete order.weightAmend;
+    if (grossKg && order.loadsFrom) order.loadsFrom.grossKg = grossKg;
+  } else order.weightAmend = { ...(order.weightAmend || {}), error: detail, at: new Date().toISOString() };
+  logHistory(order, 'kipis', 'document', detail);
+  save(db, date);
+  return order;
+}
+
 // S59: the outcome of correcting a PRK draft's plates in KIPIS. ok → the pending mark goes;
 // error → kept on the order (shown on the dashboard) and the attempt is not repeated by itself.
 function plateAmendResult(id, { ok, detail }) {
@@ -569,6 +605,6 @@ module.exports = {
   ensureOrder, listOrders, getOrder, findByPlate, activeOrderForPlate,
   setState, attachDocument, syncFromExcel, queueAndDone, normalizePlate,
   pendingConfirmations, approveOrder, rejectOrder, applyToMessage, applyToSender,
-  nextReadyNonBulk, updateOrderFields, setUnloading, changePlate, plateAmendResult, prkNumbersFiled, supersedeDraft, setOurDraftStatus, setLoadsFrom, pendingReleaseKg, setDispatchSent,
+  nextReadyNonBulk, updateOrderFields, setUnloading, changePlate, plateAmendResult, markWeightAmend, weightAmendResult, prkNumbersFiled, supersedeDraft, setOurDraftStatus, setLoadsFrom, pendingReleaseKg, setDispatchSent,
   markFailure, requeue, AUTO_RETRY_LIMIT, dateOf, daysAgo, setPrinted, isFileable, setLoadedWeight,
 };

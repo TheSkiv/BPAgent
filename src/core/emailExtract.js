@@ -144,6 +144,22 @@ function extractWeight(text) {
   return candidates.length ? Math.max(...candidates) : 0;
 }
 
+// S63: the truck's quantity when the email gives it as a bare number of tonnes on its own line —
+// Scandagra's order table: "NPK(S) 10-13-25 … , 600 kg" / "24" / the address (NUA522, MUH662,
+// 2026-11-16: the model took the 600 kg bag size as the weight → a 1-bag PRK). Only lines that are
+// nothing but a number from 1 to 45, optionally "t"; returns kg, or 0 unless every such line in
+// the text says the same.
+function bareTonnesKg(text) {
+  const found = new Set();
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const m = line.trim().match(/^(\d{1,2}(?:[.,]\d{1,3})?)\s*(?:t|tn|tonos|tonų)?\.?$/i);
+    if (!m) continue;
+    const t = parseFloat(m[1].replace(',', '.'));
+    if (t >= 1 && t <= 45) found.add(Math.round(t * 1000));
+  }
+  return found.size === 1 ? [...found][0] : 0;
+}
+
 // The quantity on one waybill (važtaraštis) PDF, in kg. The terminal's waybills put it in the
 // "Kiekis" table as unit then amount after the product code: "(TRGATKAR501) t	12,000" — tonnes
 // with a decimal comma (12,000 t = 12 000 kg). Returns 0 unless exactly one quantity is found.
@@ -170,4 +186,4 @@ function extractAll(text, subject = '') {
   };
 }
 
-module.exports = { extractAll, extractPlatePairs, extractPlates, extractDriver, extractCargo, extractIsBulk, extractWeight, waybillWeightKg, stripHtml };
+module.exports = { extractAll, extractPlatePairs, extractPlates, extractDriver, extractCargo, extractIsBulk, extractWeight, waybillWeightKg, bareTonnesKg, stripHtml };

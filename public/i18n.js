@@ -54,6 +54,8 @@
     'Plates — tractor / trailer, as filed into KIPIS': 'Numeriai — vilkikas / priekaba, kaip bus įrašyti į KIPIS',
     'Plates not changed.': 'Numeriai nepakeisti.',
     'Plates changed to {plate} — correcting PRK {prk} in KIPIS…': 'Numeriai pakeisti į {plate} — taisomas PRK {prk} KIPIS…',
+    'Weight changed — correcting PRK {prk} in KIPIS…': 'Svoris pakeistas — taisomas PRK {prk} KIPIS…',
+    'Saved; the PRK weight is corrected in KIPIS when it is free ({why}).': 'Išsaugota; PRK svoris bus pataisytas KIPIS, kai jis bus laisvas ({why}).',
     'Plates saved; the PRK is corrected in KIPIS when it is free ({why}).': 'Numeriai išsaugoti; PRK KIPIS bus pataisytas, kai KIPIS atsilaisvins ({why}).',
     'Weight, kg': 'Svoris, kg',
     'Gross weight, kg — goes into the PRK as written': 'Bruto svoris, kg — į PRK įrašomas taip, kaip parašyta',

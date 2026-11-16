@@ -14,7 +14,7 @@ function formatReceived(dateStr) {
   }
 }
 const { isAuthorized, checkConnection, fetchRecentEmails, unmarkSeen, fetchEmailsMatching, fetchAttachmentText } = require('../core/imapMail');
-const { extractAll, extractPlatePairs, extractPlates, stripHtml, waybillWeightKg } = require('../core/emailExtract');
+const { extractAll, extractPlatePairs, extractPlates, stripHtml, waybillWeightKg, extractWeight, bareTonnesKg } = require('../core/emailExtract');
 const { extractOrders } = require('../core/aiExtract');
 const { deliveryFromText } = require('../core/cmr');
 const { applyPlateChange } = require('../core/plateChange');
@@ -577,6 +577,26 @@ async function pollAndProcessEmails({ max, query }) {
       if (Number(ext.orders[0].weight) !== sum) {
         console.log(`Weight: ${ext.orders[0].plates.join('/')} has ${weights.length} waybills (${weights.join(' + ')} kg) — weight ${ext.orders[0].weight || 'none'} → ${sum}`);
         ext.orders[0].weight = sum;
+      }
+    });
+
+    // S63: a bag size is not a truck's weight. A bagged truck read with 1 500 kg or less (the
+    // bag-size range — "…, 600 kg" in the cargo name) was misread: NUA522 and MUH662 got 1-bag,
+    // 601 kg PRK drafts (2026-11-16). The real quantity is taken from the email without the
+    // model — a written weight ("24 t", "24 000 kg"), else a bare number of tonnes on its own line
+    // — and only when the email has one truck. Not found → the weight is left empty, so the truck
+    // stops with "no weight" for a person instead of being filed wrong (RULES.md Rule 4).
+    keptEmails.forEach((email, k) => {
+      const ext = extractions[k];
+      if (!ext?.relevant) return;
+      for (const o of ext.orders) {
+        const w = Number(o.weight) || 0;
+        if (o.bulk || !(w > 0 && w <= 1500)) continue;
+        const body = stripHtml(email.body || '');
+        const text = `${email.subject || ''}\n${body}\n${email.attachmentText || ''}`;
+        const real = ext.orders.length === 1 ? (extractWeight(text) || bareTonnesKg(body)) : 0;
+        console.log(`Weight: ${o.plates.join('/')} in "${email.subject}" was read as ${w} kg — a bag size, not a truck load → ${real ? real + ' kg (from the email text)' : 'left empty: enter it in the truck window'}`);
+        o.weight = real || '';
       }
     });
 

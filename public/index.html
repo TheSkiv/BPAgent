@@ -293,6 +293,7 @@
           <div class="label">${esc(st.label)}</div>
           ${st.reason ? `<div class="reason">${esc(st.reason)}</div>` : ''}
           ${o.plateAmend ? `<div class="reason" style="color:var(--${o.plateAmend.error ? 'red' : 'warn-ink'})">${esc(o.plateAmend.error ? o.plateAmend.error : t('Plates changed to {plate} — correcting PRK {prk} in KIPIS…', { plate: o.plateAmend.plate, prk: o.plateAmend.prk }))}</div>` : ''}
+          ${o.weightAmend ? `<div class="reason" style="color:var(--${o.weightAmend.error ? 'red' : 'warn-ink'})">${esc(o.weightAmend.error ? o.weightAmend.error : t('Weight changed — correcting PRK {prk} in KIPIS…', { prk: o.weightAmend.prk }))}</div>` : ''}
           <div class="actions">${actionsHtml(o, st)}</div>
         </div>
       </article>`;
@@ -826,6 +827,11 @@
         });
         if (d.status === 'ok') {
           $('modalStatus').innerHTML = `<span class="ok">${t('Saved')}${[d.cargo, d.vessel].filter(Boolean).length ? ': ' + esc([d.cargo, d.vessel].filter(Boolean).join(' · ')) : ''}.${d.requeued ? t(' Filing it again now.') : ''}</span>`;
+          // S62: the PRK draft's weight corrected in KIPIS — say how it went.
+          if (d.amend) {
+            const a = d.amend;
+            toast(a.ok ? 'ok' : a.waiting ? 'warn' : 'err', a.ok ? a.detail : a.waiting ? t('Saved; the PRK weight is corrected in KIPIS when it is free ({why}).', { why: t(a.waiting) }) : a.detail, !a.ok);
+          }
           loadPipeline(); setTimeout(closeOrder, 1000);
         } else $('modalStatus').innerHTML = `<span class="err">${esc(t(d.error || 'Not saved — order not found.'))}</span>`;
       } catch (err) { $('modalStatus').innerHTML = `<span class="err">${esc(t('Network error: {msg}', { msg: err.message }))}</span>`; }

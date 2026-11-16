@@ -119,6 +119,25 @@ Pagrindinis transportas. Seen live on `261113-001050-PRK`: one row, Numeris `MML
 
 Never on a `Pateiktas` / later PRK or one a person made (refused before KIPIS is opened).
 
+## Correcting the weight on a saved draft (`setDraftWeight`) — S62, 2026-11-16
+
+Our own `Ruošiamas` draft only (Rule 8), opened from the Ruošiamas list (`openFromDraftList`,
+header checked: same number, Ruošiamas). Run live on 261116-001691-PRK and 261116-001780-PRK.
+
+1. *Informacija* tab (shown on opening): read `[id$=":prkr_info:instrukcijos"]`. Bagged: rewrite it
+   with `composeBagInstructions([existing text], bags)` — only the count in "KRAUNASI n, BIG BAGAI!"
+   changes, every other line stays. Bulk: untouched.
+2. Tab link **Kroviniai** (visible `a` with exactly that text). The row's inputs are the same as on
+   a new document: `input[name*="prkr_kroviniai"][name*=":0:"]` — nth(0) = Svoris bruto, kg;
+   nth(2) = Vietų skaičius. A second cargo line (`:1:`) → stop, nothing changed.
+3. Fill Svoris bruto (and Vietų skaičius when bagged); read both back. Mismatch → stop, not saved.
+4. The document's **Saugoti** (`input[type="submit"][value="Saugoti"]:visible`, last) → `confirmSaved`
+   (same number, Ruošiamas).
+5. Read the Kroviniai row again, then tab **Informacija** and the Instrukcijos text. Mismatch → error
+   on the truck.
+
+Never touched: Pateikti, any Šalinti, the lot, the plates, the packaging select.
+
 ## Deleting a saved draft (`Šalinti`) — end-of-day sweep
 
 Mapped from `krova/prasymas-krovai.jsp` on a real `Ruošiamas` draft (`260720-005851-PRK`).
