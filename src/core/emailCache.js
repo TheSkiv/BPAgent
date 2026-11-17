@@ -1,4 +1,5 @@
 const fs   = require('fs');
+const { writeJson } = require('./jsonFile');
 const path = require('path');
 const { todayString } = require('./dateManager');
 
@@ -16,7 +17,7 @@ function loadCache(date) {
 function saveEmailData(plate, data) {
   const cache = loadCache();
   cache[plate] = data;
-  fs.writeFileSync(cachePath(), JSON.stringify(cache));
+  writeJson(cachePath(), cache);
 }
 
 function getEmailData(plate, date) {

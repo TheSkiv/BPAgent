@@ -7,6 +7,7 @@ const { ImapFlow }    = require('imapflow');
 const { simpleParser } = require('mailparser');
 const XLSX   = require('xlsx');
 const fs     = require('fs');
+const { writeJson } = require('./jsonFile');
 const path   = require('path');
 const { PDFParse } = require('pdf-parse');
 const { todayString } = require('./dateManager');
@@ -85,7 +86,7 @@ function loadSeenIds() {
 function markSeen(ids) {
   const seen = loadSeenIds();
   ids.forEach(id => seen.add(id));
-  fs.writeFileSync(seenFilePath(), JSON.stringify([...seen]));
+  writeJson(seenFilePath(), [...seen]);
 }
 
 // A check that failed after fetching (e.g. the AI extraction was unreachable) hands its emails
@@ -93,7 +94,7 @@ function markSeen(ids) {
 function unmarkSeen(ids) {
   const seen = loadSeenIds();
   ids.forEach(id => seen.delete(String(id)));
-  fs.writeFileSync(seenFilePath(), JSON.stringify([...seen]));
+  writeJson(seenFilePath(), [...seen]);
 }
 
 function startOfToday() {

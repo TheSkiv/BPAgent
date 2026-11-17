@@ -89,6 +89,21 @@ async function readPrkListFromDom(page) {
 // KIPIS navigation is stateful JSF — a direct URL lands on Pranešimai, not the list. Reach it
 // the way a human does: the left-hand shortcut, falling back to Krova → Prašymai krovai.
 async function navigateToPrkList(page) {
+  try {
+    return await menuToPrkList(page);
+  } catch (err) {
+    // The list is reached from whatever page the window is on. Once that page never went quiet,
+    // every 5-minute sync timed out the same way (27 in a row, 2026-11-17); filing starts from the
+    // home page and never had this. One more try from there.
+    if (!/Timeout \d+ms exceeded/.test(err.message || '')) throw err;
+    console.warn(`PRK list: ${err.message.split('\n')[0]} — trying again from the KIPIS home page`);
+    await page.goto('https://kipis.lt');
+    await page.waitForLoadState('networkidle');
+    return menuToPrkList(page);
+  }
+}
+
+async function menuToPrkList(page) {
   const shortcut = page.locator('a:has-text("Prašymai krovai")').first();
   if (await shortcut.count().catch(() => 0) && await shortcut.isVisible().catch(() => false)) {
     await shortcut.click();

@@ -1,4 +1,5 @@
 const fs   = require('fs');
+const { writeJson } = require('./jsonFile');
 const path = require('path');
 const { todayString } = require('./dateManager');
 
@@ -20,13 +21,13 @@ function markDone(plate) {
   const done = loadDone();
   normalizePlate(plate).split('').length; // just normalize
   done.add(normalizePlate(plate));
-  fs.writeFileSync(donePath(), JSON.stringify([...done]));
+  writeJson(donePath(), [...done]);
 }
 
 function unmarkDone(plate) {
   const done = loadDone();
   done.delete(normalizePlate(plate));
-  fs.writeFileSync(donePath(), JSON.stringify([...done]));
+  writeJson(donePath(), [...done]);
 }
 
 function isDone(plate) {

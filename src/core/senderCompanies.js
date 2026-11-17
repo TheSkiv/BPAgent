@@ -1,4 +1,5 @@
 const fs   = require('fs');
+const { readJson, writeJson } = require('./jsonFile');
 const path = require('path');
 
 const FILE = path.resolve(__dirname, '../../config/sender_companies.json');
@@ -13,12 +14,11 @@ function parseAddress(from) {
 }
 
 function loadMap() {
-  if (!fs.existsSync(FILE)) return {};
-  try { return JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch { return {}; }
+  return readJson(FILE, {});
 }
 
 function saveMap(map) {
-  fs.writeFileSync(FILE, JSON.stringify(map, null, 1));
+  writeJson(FILE, map, 1);
 }
 
 // Small trucking outfits often sign with the company name in both the "first" and "last"

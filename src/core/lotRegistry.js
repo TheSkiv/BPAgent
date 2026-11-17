@@ -1,4 +1,5 @@
 const fs   = require('fs');
+const { readJson, writeJson } = require('./jsonFile');
 const path = require('path');
 const { sameCargo, matchingRows } = require('./stockCache');
 
@@ -11,10 +12,9 @@ const OLD_MARKS_PATH = path.resolve(__dirname, '../../config/lot_marks.json');
 const MATCH_TOLERANCE = 0.10;
 
 function load() {
-  try {
-    const d = JSON.parse(fs.readFileSync(REGISTRY_PATH, 'utf8'));
-    return { lots: Array.isArray(d.lots) ? d.lots : [] };
-  } catch {
+  const d = readJson(REGISTRY_PATH, null);
+  if (d) return { lots: Array.isArray(d.lots) ? d.lots : [] };
+  {
     // First run: carry over the loading orders from the old marks file.
     let old = [];
     try { old = JSON.parse(fs.readFileSync(OLD_MARKS_PATH, 'utf8')).lots || []; } catch { /* none */ }
@@ -26,7 +26,7 @@ function load() {
 }
 
 function save(d) {
-  fs.writeFileSync(REGISTRY_PATH, JSON.stringify(d, null, 1));
+  writeJson(REGISTRY_PATH, d, 1);
 }
 
 function listLots() {

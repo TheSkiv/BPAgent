@@ -1,6 +1,7 @@
 const ExcelJS = require('exceljs');
 const path    = require('path');
 const fs      = require('fs');
+const { readJson, writeJson } = require('./jsonFile');
 
 const SENDERS_FILE   = path.resolve(__dirname, '../../config/senders.xlsx');
 // Explicit human confirmation. Being in the Check column is NOT confirmation — unknown senders
@@ -133,15 +134,12 @@ async function populateFromList(froms) {
 }
 
 function loadConfirmed() {
-  if (!fs.existsSync(CONFIRMED_FILE)) return [];
-  try {
-    const parsed = JSON.parse(fs.readFileSync(CONFIRMED_FILE, 'utf8'));
-    return Array.isArray(parsed) ? parsed : [];
-  } catch { return []; }
+  const parsed = readJson(CONFIRMED_FILE, []);
+  return Array.isArray(parsed) ? parsed : [];
 }
 
 function saveConfirmed(list) {
-  fs.writeFileSync(CONFIRMED_FILE, JSON.stringify(list, null, 1));
+  writeJson(CONFIRMED_FILE, list, 1);
 }
 
 function isConfirmed(from) {

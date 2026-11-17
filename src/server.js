@@ -105,6 +105,15 @@ app.use('/gmail/emails', (req, res, next) => {
 app.use('/gmail', gmailRoute);
 
 let isRunning = false;
+const KIPIS_BUSY = 'Another KIPIS job is running — try again in a moment.';
+// Every job takes the lock here, right before it drives KIPIS: the earlier `isRunning` checks sit
+// before an await (the session probe, up to 20 s), and two jobs that both passed one used to drive
+// the same window at once (the mail timer's round and the shift tick).
+function claimKipis() {
+  if (isRunning) return false;
+  isRunning = true;
+  return true;
+}
 
 // KIPIS session for the dashboard: 'main' | 'login' | 'closed' | 'error', and since when.
 // Re-probes when the last answer is over 2 minutes old and no job is running.
@@ -154,7 +163,7 @@ app.post('/run-prk', async (req, res) => {
   if (notReady) return res.json({ status: 'error', message: notReady });
 
   console.log(`Received request: run-prk | ${value}`);
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
 
   orderStore.syncFromExcel();
   const tracked = orderStore.activeOrderForPlate(value);
@@ -194,7 +203,7 @@ app.post('/run-prk', async (req, res) => {
 // Auto-escalates past KIPIS's own row cap so the read is never silently truncated.
 app.post('/prk/export', async (req, res) => {
   if (isRunning) return res.json({ status: 'error', message: 'Already running. Wait for the current job.' });
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   try {
     const { readFullPrkList } = require('../KIPIS_skills/PRK/exportPrkList');
     const { findDeletable }   = require('../KIPIS_skills/PRK/prkLedger');
@@ -338,7 +347,7 @@ app.post('/queue/process-next', async (req, res) => {
   const next = orderStore.nextReadyNonBulk();
   if (!next) return res.json({ status: 'empty', message: 'No ready non-bulk orders in the queue.' });
 
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   try {
     const r = await fileOrder(next, 'queue worker');
     if (r.outcome === 'failed') return res.json({ status: 'error', order: next.id, plate: next.plate, message: r.message });
@@ -369,6 +378,14 @@ async function fileOrder(order, actor) {
 }
 
 async function fileOrderOnce(order, actor, run) {
+  const missing = orderStore.missingForPrk(order);
+  if (missing.length) {
+    const message = `not filed — the order has no ${missing.join(', ')}; fill it in and it files by itself (KIPIS not touched)`;
+    run.result = { blocked: message };
+    orderStore.setState(order.id, 'failed', { actor: 'system', detail: message });
+    orderStore.markFailure(order.id, 'data');
+    return { id: order.id, plate: order.plate, cargo: order.cargo, outcome: 'blocked', message };
+  }
   orderStore.setState(order.id, 'filing', { actor: 'kipis', detail: actor });
   console.log(`Queue: processing ${order.id} | ${order.plate}`);
   const base = { id: order.id, plate: order.plate, cargo: order.cargo };
@@ -430,6 +447,11 @@ async function fileAllReady(actor, { urgent = false } = {}) {
       .filter(o => orderStore.isFileable(o) && !tried.has(o.id))
       .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''))[0];
     if (!next) break;
+    if (orderStore.missingForPrk(next).length) {
+      tried.add(next.id);
+      summary.blocked.push(await fileOrder(next, actor));
+      continue;
+    }
     const notReady = await kipisNotReady();
     if (notReady) { summary.stoppedBecause = notReady; break; }
     tried.add(next.id);
@@ -517,7 +539,7 @@ async function autoFile(reason, quietMs) {
     lastAutoFile = { at: new Date().toISOString(), reason, skipped: blocked };
     return;
   }
-  isRunning = true;
+  if (!claimKipis()) return;
   try {
     // A round the operator started (OPERATOR_ACTION_QUIET_MS) is someone waiting: urgent (S50).
     const s = await fileAllReady(`auto-filing (${reason})`, { urgent: quietMs === OPERATOR_ACTION_QUIET_MS });
@@ -574,7 +596,7 @@ async function readPrkList(page, { fresh = false, full = false } = {}) {
 async function syncWithKipis(reason, automatic, quietMs) {
   const blocked = automatic ? await autoBlocked(quietMs) : (isRunning ? 'another KIPIS job is running' : await kipisNotReady());
   if (blocked) return (lastKipisSync = { at: new Date().toISOString(), reason, skipped: blocked });
-  isRunning = true;
+  if (!claimKipis()) return (lastKipisSync = { at: new Date().toISOString(), reason, skipped: KIPIS_BUSY });
   try {
     const page = getPage();
     const listed = await readPrkList(page, { fresh: !automatic || quietMs !== undefined });
@@ -636,7 +658,7 @@ async function prkPdfFor(order) {
   if (isRunning) return { why: 'KIPIS is busy with another job' };
   const notReady = await kipisNotReady();
   if (notReady) return { why: 'KIPIS is not open or logged out' };
-  isRunning = true;
+  if (!claimKipis()) return { why: 'KIPIS is busy with another job' };
   try {
     const page = getPage();
     const pdf = await withAutomation(page, () => prkPdf.fetchPrkPdf(page, number));
@@ -723,7 +745,7 @@ app.get('/dispatch/preview', async (req, res) => {
       if (isRunning) return res.json({ status: 'error', message: 'Another KIPIS job is running — try again in a moment.' });
       const notReady = await kipisNotReady();
       if (notReady) return res.json({ status: 'error', message: notReady });
-      isRunning = true;
+      if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
       try {
         const page = getPage();
         const pdf = await withAutomation(page, () => prkPdf.fetchPrkPdf(page, number));
@@ -877,25 +899,41 @@ function dropPrintedPdfs(orders) {
   }
 }
 
+// A PDF that cannot be fetched is tried again later, not every minute (each try takes the KIPIS
+// window to the PRK list), and one failure no longer stops the others. After PDF_MAX_TRIES it
+// waits for the operator's own Print or Send email, which still fetch on demand.
+const PDF_RETRY_MS = 5 * 60 * 1000;
+const PDF_MAX_TRIES = 4;
+const pdfFailures = new Map();   // PRK number → { tries, nextAt }
+const pdfDue = o => {
+  const f = pdfFailures.get(o.docs.PRK.number);
+  return !f || (f.tries < PDF_MAX_TRIES && Date.now() >= f.nextAt);
+};
+
 async function prepareDispatches() {
   const recent = [...orderStore.listOrders(), ...orderStore.listOrders(orderStore.daysAgo(1))];
   dropPrintedPdfs(recent);
-  const waiting = recent.filter(needsPrkPdf).slice(0, 3);
+  const waiting = recent.filter(o => needsPrkPdf(o) && pdfDue(o)).slice(0, 3);
   if (!waiting.length || await autoBlocked(AFTER_PATEIKTI_QUIET_MS)) return;   // the operator has just pressed Pateikti: a short wait is enough
-  isRunning = true;
+  if (!claimKipis()) return;
   try {
     const page = getPage();
     for (const o of waiting) {
       const number = o.docs.PRK.number;
-      const pdf = await withAutomation(page, () => prkPdf.fetchPrkPdf(page, number));
-      dispatchPdfs.set(o.id, { number, filename: pdf.filename, buffer: pdf.buffer });
-      orderStore.setPrkPdfFetched(o.id, number);
-      console.log(o.bulk
-        ? `PRK ready to print: ${o.plate} ${number} (${o.docs.PRK.status}; PDF in memory)`
-        : `Dispatch email ready: ${o.plate} ${number} (PDF in memory, for Send and for printing)`);
+      try {
+        const pdf = await withAutomation(page, () => prkPdf.fetchPrkPdf(page, number));
+        dispatchPdfs.set(o.id, { number, filename: pdf.filename, buffer: pdf.buffer });
+        orderStore.setPrkPdfFetched(o.id, number);
+        pdfFailures.delete(number);
+        console.log(o.bulk
+          ? `PRK ready to print: ${o.plate} ${number} (${o.docs.PRK.status}; PDF in memory)`
+          : `Dispatch email ready: ${o.plate} ${number} (PDF in memory, for Send and for printing)`);
+      } catch (err) {
+        const tries = (pdfFailures.get(number)?.tries || 0) + 1;
+        pdfFailures.set(number, { tries, nextAt: Date.now() + PDF_RETRY_MS * 2 ** (tries - 1) });
+        console.error(`Preparing a dispatch email failed (${o.plate}, try ${tries} of ${PDF_MAX_TRIES}${tries >= PDF_MAX_TRIES ? ' — left for Print / Send email' : ''}):`, err.message);
+      }
     }
-  } catch (err) {
-    console.error('Preparing a dispatch email failed:', err.message);
   } finally {
     isRunning = false;
   }
@@ -981,7 +1019,7 @@ app.get('/prk/recent', async (req, res) => {
   if (isRunning) return res.json({ status: 'error', message: 'Already running. Wait for the current job.' });
   const notReady = await kipisNotReady();
   if (notReady) return res.json({ status: 'error', message: notReady });
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   try {
     const { recentPrks } = require('../KIPIS_skills/PRK/exportPrkList');
     const listed = await withAutomation(getPage(), () => recentPrks(2));
@@ -1005,7 +1043,7 @@ app.post('/queue/file-all', async (req, res) => {
   if (isRunning) return res.json({ status: 'error', message: 'Already running. Wait for the current job.' });
   const notReady = await kipisNotReady();
   if (notReady) return res.json({ status: 'error', message: notReady });
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   try {
     res.json({ status: 'ok', ...(await fileAllReady('batch: File all ready')) });
   } catch (err) {
@@ -1066,7 +1104,7 @@ async function runCleanup(by, opts = {}) {
   if (isRunning) return { status: 'busy', message: 'Another KIPIS job is running.' };
   const notReady = await kipisNotReady();
   if (notReady) return { status: 'error', message: notReady };
-  isRunning = true;
+  if (!claimKipis()) return { status: 'busy', message: KIPIS_BUSY };
   console.log(`PRK cleanup: starting (${by})`);
   const state = { at: new Date().toISOString(), by };
   try {
@@ -1131,7 +1169,7 @@ app.post('/prk/cleanup-finished', async (req, res) => {
   if (isRunning) return res.json({ status: 'busy', message: 'Another KIPIS job is running.' });
   const notReady = await kipisNotReady();
   if (notReady) return res.json({ status: 'error', message: notReady });
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   try {
     const page = getPage();
     const recent = lastListed.listed && Date.now() - lastListed.at < FULL_READ_AFTER_MS ? lastListed.listed : [];
@@ -1152,7 +1190,7 @@ app.post('/prk/delete', async (req, res) => {
   if (isRunning) return res.json({ status: 'error', message: 'Already running. Wait for the current job.' });
   const notReady = await kipisNotReady();
   if (notReady) return res.json({ status: 'error', message: notReady });
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   console.log(`Received request: prk/delete | ${n}`);
   try {
     const page = getPage();
@@ -1173,7 +1211,7 @@ app.get('/prk/pdf-check', async (req, res) => {
   if (isRunning) return res.json({ status: 'error', message: 'Already running. Wait for the current job.' });
   const notReady = await kipisNotReady();
   if (notReady) return res.json({ status: 'error', message: notReady });
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   try {
     const page = getPage();
     const pdf = await withAutomation(page, () => prkPdf.fetchPrkPdf(page, n));
@@ -1192,7 +1230,7 @@ app.get('/prk/open', async (req, res) => {
   if (isRunning) return res.json({ status: 'error', message: 'Already running. Wait for the current job.' });
   const notReady = await kipisNotReady();
   if (notReady) return res.json({ status: 'error', message: notReady });
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   try {
     const page = getPage();
     // ?via=list opens it from the Ruošiamas list (the way deletion does), else universal search.
@@ -1223,7 +1261,7 @@ app.post('/prk/amend', async (req, res) => {
   if (isRunning) return res.json({ status: 'error', message: 'Already running.' });
   const notReady = await kipisNotReady();
   if (notReady) return res.json({ status: 'error', message: notReady });
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   const results = [];
   try {
     const page = getPage();
@@ -1258,7 +1296,7 @@ app.post('/kipis/explore-lot', async (req, res) => {
   if (isRunning) return res.json({ status: 'error', message: 'Already running.' });
   const notReady = await kipisNotReady();
   if (notReady) return res.json({ status: 'error', message: notReady });
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   try {
     const page = getPage();
     const out = await withAutomation(page, async () => {
@@ -1328,7 +1366,7 @@ app.get('/kipis/lots', async (req, res) => {
   if (isRunning) return res.json({ status: 'error', message: 'Already running. Wait for the current job.' });
   const notReady = await kipisNotReady();
   if (notReady) return res.json({ status: 'error', message: notReady });
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   try {
     const { rows, lotCount, truncated } = await kipisSearch(q);
     const shown = rows
@@ -1469,7 +1507,7 @@ app.post('/lots/scan', async (req, res) => {
   if (isRunning) return res.json({ status: 'error', message: 'Already running. Wait for the current job.' });
   const notReady = await kipisNotReady();
   if (notReady) return res.json({ status: 'error', message: notReady });
-  isRunning = true;
+  if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   try {
     const { rows, truncated } = await kipisSearch(q);
     if (truncated) return res.json({ status: 'error', message: `"${q}" matches over 500 lots in KIPIS — use a more specific word` });
@@ -1767,7 +1805,7 @@ async function processPlateAmends({ only = null, quietMs = OPERATOR_QUIET_MS } =
     console.log(`PRK plate correction waits: ${todo.map(o => `${o.plate} ${o.plateAmend.prk}`).join(', ')} — ${blocked}`);
     return [{ id: todo[0].id, waiting: blocked }];
   }
-  isRunning = true;
+  if (!claimKipis()) return [{ id: todo[0].id, waiting: KIPIS_BUSY }];
   const out = [];
   try {
     const page = getPage();
@@ -1810,7 +1848,7 @@ async function processWeightAmends({ only = null, quietMs = OPERATOR_QUIET_MS } 
     console.log(`PRK weight correction waits: ${todo.map(o => `${o.plate} ${o.weightAmend.prk}`).join(', ')} — ${blocked}`);
     return [{ id: todo[0].id, waiting: blocked }];
   }
-  isRunning = true;
+  if (!claimKipis()) return [{ id: todo[0].id, waiting: KIPIS_BUSY }];
   const out = [];
   try {
     const page = getPage();

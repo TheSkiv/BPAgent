@@ -1,4 +1,5 @@
 const fs   = require('fs');
+const { readJson, writeJson } = require('./jsonFile');
 const path = require('path');
 const http = require('http');
 const { sameCargo, matchingRows, fetchStockRows } = require('./stockCache');
@@ -25,16 +26,13 @@ const DEFAULT_CONFIG = {
 };
 
 function loadConfig() {
-  try {
-    const c = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-    return { sellers: Array.isArray(c.sellers) ? c.sellers : DEFAULT_CONFIG.sellers, companies: c.companies || {} };
-  } catch {
-    return JSON.parse(JSON.stringify(DEFAULT_CONFIG));
-  }
+  const c = readJson(CONFIG_PATH, null);
+  if (!c) return JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+  return { sellers: Array.isArray(c.sellers) ? c.sellers : DEFAULT_CONFIG.sellers, companies: c.companies || {} };
 }
 
 function saveConfig(c) {
-  fs.writeFileSync(CONFIG_PATH, JSON.stringify(c, null, 1));
+  writeJson(CONFIG_PATH, c, 1);
 }
 
 // "Linas Agro, AB" / "UAB Baltic Agro" / "Balticagrolt" → comparable keys without legal forms.

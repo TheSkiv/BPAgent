@@ -1,4 +1,5 @@
 const fs   = require('fs');
+const { readJson, writeJson } = require('./jsonFile');
 const path = require('path');
 const XLSX = require('xlsx');
 const { todayString, todayFilePath } = require('./dateManager');
@@ -27,17 +28,12 @@ function normalizePlate(str) {
 
 function load(date) {
   const p = statePath(date);
-  if (!fs.existsSync(p)) return { seq: 0, orders: [] };
-  try {
-    const db = JSON.parse(fs.readFileSync(p, 'utf8'));
-    return { seq: db.seq || 0, orders: Array.isArray(db.orders) ? db.orders : [] };
-  } catch {
-    return { seq: 0, orders: [] };
-  }
+  const db = readJson(p, { seq: 0, orders: [] });
+  return { seq: db.seq || 0, orders: Array.isArray(db.orders) ? db.orders : [] };
 }
 
 function save(db, date) {
-  fs.writeFileSync(statePath(date), JSON.stringify(db, null, 1));
+  writeJson(statePath(date), db, 1);
 }
 
 // An order id starts with its day ("2026-11-10-003"), which names the file it lives in — so an
@@ -599,6 +595,16 @@ function applyToSender(sender, fn, date) {
 // was loaded with (S9) — a weight typed earlier must not file a PRK before the truck is loaded.
 const isFileable = o => o.state === 'ready' && (!o.bulk || !!o.loadedKg);
 
+// What a ready order still lacks for its PRK (Rule 4: never invent data). Checked before KIPIS is
+// touched: NDR243 ran a filing twice that could only fail on "Field Weight not found".
+function missingForPrk(o) {
+  const missing = [];
+  if (!String(o.plate || '').trim()) missing.push('plates');
+  if (!String(o.cargo || '').trim()) missing.push('cargo');
+  if (!o.bulk && !(Number(o.weight) > 0)) missing.push('weight (bags or kg)');
+  return missing;
+}
+
 // S9: the terminal reported a bulk truck's loaded weight and the operator entered it. It becomes
 // the order's net and gross weight (bulk has no bags), and the truck goes back in line for its PRK.
 function setLoadedWeight(id, kg, { date } = {}) {
@@ -630,5 +636,5 @@ module.exports = {
   setState, attachDocument, syncFromExcel, queueAndDone, normalizePlate,
   pendingConfirmations, approveOrder, rejectOrder, applyToMessage, applyToSender,
   nextReadyNonBulk, updateOrderFields, setUnloading, changePlate, plateAmendResult, markWeightAmend, weightAmendResult, prkNumbersFiled, supersedeDraft, setOurDraftStatus, setLoadsFrom, pendingReleaseKg, setDispatchSent, setPrkPdfFetched,
-  markFailure, requeue, AUTO_RETRY_LIMIT, dateOf, daysAgo, setPrinted, isFileable, setLoadedWeight,
+  markFailure, requeue, AUTO_RETRY_LIMIT, dateOf, daysAgo, setPrinted, isFileable, missingForPrk, setLoadedWeight,
 };

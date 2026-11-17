@@ -1326,6 +1326,43 @@ Send and the KIPIS MFA code.
   a Friday draft surviving a Monday cleanup.
   **Decided (owner, 2026-11-16): on its own day.** A truck dated tomorrow appears tomorrow; to
   prepare its PRK the afternoon before, the operator clicks **To today**.
+- [~] **S65. Review fixes from the logs — 2026-11-17 (owner asked for a code review, then "fix 1–5").**
+  **TO TEST (owner, 2026-11-17):** 1 is checked live; 2–5 still need a live check — a damaged
+  day file stops the job and is copied aside (2); a ready truck without a weight stops with the
+  reason and files after Fix order (3); an older PRK's PDF is fetched, a failing one backs off (4);
+  a KIPIS sync timeout recovers from the home page (5). Tick each here when seen.
+  1. **One KIPIS job at a time, for real.** Every job checked `isRunning`, then awaited the
+     session probe (up to 20 s), then set it — so the mail timer's round and the shift tick could
+     both pass and drive the window together. Now each job takes the lock in one step
+     (`claimKipis()` in `server.js`) right before KIPIS; the loser gets "Another KIPIS job is
+     running" and touches nothing. **Checked live:** two syncs fired at once → one ran, one busy.
+  2. **No silent loss of a day file.** `orderStore.load` returned an empty day when the JSON could
+     not be read, and the next save overwrote it; writes were not atomic, and the server restarts
+     in a loop. New `src/core/jsonFile.js`: writes go to a temp file and replace in one step; an
+     unreadable order / settings file (orders, `owners.json`, `lots.json`, confirmed senders,
+     sender companies, `releases.json`) is copied aside (`*.unreadable-<time>`) and the error
+     stops the job instead of starting empty. Caches (seen mail, email cache, done list) still
+     count an unreadable file as empty but are written atomically. Tested offline.
+  3. **A truck with missing data never reaches KIPIS.** Ready orders without plates, cargo, or
+     (bagged) a weight now stop before any KIPIS step: `failed` with "the order has no weight (bags
+     or kg); fill it in and it files by itself (KIPIS not touched)" — the Fix order edit requeues it
+     (S4). Was: NDR243 (11-11, 11-16) ran a filing that could only fail on "Field Weight not
+     found". In the stored history no truck without a weight was ever saved, so nothing that
+     worked is stopped. Not yet seen live.
+  4. **PRK PDF fetch.** `prkPdf.fetchPrkPdf` searched only PRKs submitted yesterday–today; an
+     older PRK (261110-008268, 43 failures, one a minute) was never found. The search now starts at
+     the day in the PRK number. `prepareDispatches` handles each truck alone (one failure no longer
+     stops the others) and backs off: 5, 10, 20 min, then after 4 tries leaves it to Print / Send
+     email. Not yet seen live.
+  5. **Stuck page → PRK list from the home page.** 27 KIPIS syncs in a row timed out on
+     `waitForLoadState('networkidle')` — one stuck page, every 5 minutes, because the list is
+     reached from whatever page the window is on. `navigateToPrkList` now, on a timeout, goes to
+     the KIPIS home page and tries once more (filing always started there). The other ~40
+     `networkidle` waits are unchanged: shortening them blind could read a page before it loads.
+     Not yet seen live.
+  Still open from the same review: SMTP adds an error listener per command (the
+  MaxListenersExceeded warning), `server.err` has no timestamps and is never rotated, bounces /
+  auto-replies / our own domain land in "possibly missed", filing still reads the Excel row (S14).
 - [x] **S48. "DAP is almost never caught as cargo" — 2026-11-12 (owner).** Checked: the UHB
   "Release 291568 DAP" email (126477) extracts DAP + BULK for all 4 trucks, alone and in its real
   batch (126466–126470, twice); every DAP order's Excel row says DAP/BULK (the 2026-11-12 ones
@@ -1539,6 +1576,13 @@ Send and the KIPIS MFA code.
   (A19a "save the PDF" is folded into A19b).
 - **D9. Transwina buys from Helm** — 2026-11-10. Companies with no release line of their own get
   a "Buys from" seller on the Lots & owners page (`config/owners.json`).
+- **D12. Lot owners stay confirmed by a person** — owner, 2026-11-17. The weight-based owner
+  suggestion is never accepted by itself, even with one candidate.
+- **D13. D11 stands: the dispatch email is sent by a person** — owner, 2026-11-17: "human needs
+  to review the email, not just the PRK". No automatic Send after Pateikti.
+- **Baltic Agro TSP (HDM755//NJ615, 2026-11-12)** — owner, 2026-11-17: the email was sent to us
+  by accident; Baltic Agro has no Helm release for TSP. Not a gap to set up (the order was already
+  cancelled by hand).
 - *Open:* none.
 
 ---

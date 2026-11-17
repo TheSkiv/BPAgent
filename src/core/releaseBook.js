@@ -7,6 +7,7 @@
 // config/releases.json; the operator can add a release by hand and set its vessel. owners.js merges
 // these with the stock server's list, which stays the authority for what is left when it has them.
 const fs   = require('fs');
+const { readJson, writeJson } = require('./jsonFile');
 const path = require('path');
 
 const BOOK_PATH = path.resolve(__dirname, '../../config/releases.json');
@@ -16,10 +17,10 @@ const DATA_DIR  = process.env.DATA_DIR || path.resolve(__dirname, '../../data');
 const RELEASE_SENDERS = [{ seller: 'Helm', domain: 'helmag.com' }];
 
 function load() {
-  try { return JSON.parse(fs.readFileSync(BOOK_PATH, 'utf8')); } catch { return { releases: {} }; }
+  return readJson(BOOK_PATH, { releases: {} });
 }
 function save(book) {
-  fs.writeFileSync(BOOK_PATH, JSON.stringify(book, null, 1) + '\n');
+  writeJson(BOOK_PATH, book, 1);
 }
 const list = () => Object.values(load().releases);
 
