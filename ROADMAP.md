@@ -1309,6 +1309,29 @@ Send and the KIPIS MFA code.
   drafts pile up otherwise. Candidate to move up once A1–A20 are under way.
 - [ ] Phone agent for driver check-in calls (Phase 8) — only once A1–A19 run reliably.
 
+- [~] **Morning close of yesterday's leftovers — BUILT 2026-11-17 (owner).** Nobody always tells
+  us a truck was cancelled or never came, so yesterday's unfinished trucks (NCD129, LBR683,
+  LID098 on 17.11) stayed on the desk. Now, once each morning from 06:00 local,
+  `src/core/staleTrucks.js` closes yesterday's carried trucks (PRK draft / waiting for its email,
+  or to print) as done, with the reason in their history — **unless** the truck was ordered for a
+  later day (its order email, or the newest email stored under its plate, names today or a later
+  date) or its gate pass was (the dispatch subject sent names one, e.g. "… (palaidas) - 11.17").
+  Only PortSystem's record changes; KIPIS is not touched — an unused draft still goes with the
+  2-day cleanup, and a Patvirtintas PRK of a truck that never came is the operator's to annul.
+  Runs once per morning, so a truck that reaches "to print" later in the day stays. Dry run on
+  17.11's three: NCD129 and LBR683 close, LID098 stays (gate pass "- 11.17"). Not yet seen live.
+- [~] **PortSystem's day is the local date — FIXED 2026-11-17 (owner).** `todayString()`
+  (`src/core/dateManager.js`) returned the UTC date, so the day (order store, seen-email list,
+  email store, orders Excel, done list) changed at 02:00 local (03:00 in summer), while the mail
+  search starts at local midnight. An email from 00:00–02:00 was filed under yesterday, then read
+  again as new when the day changed: MII815//NG923 (email 01:09) was filed as 16-025 at 01:10 and
+  again as 17-002 at 02:00. Now the local date, like `orderStore.daysAgo` already was. Held
+  trucks (S64) now come in at midnight, not 02:00. Boundary tested (23:59, 00:01, 01:10, 02:00,
+  summer). Not yet seen live over a night.
+- [~] **Email time in the order dialog — 2026-11-17 (owner).** Pressing a plate now shows when
+  its email arrived, next to the sender (`from · YYYY-MM-DD HH:MM`). The email store
+  (`data/email_cache_<date>.json`) now keeps the email's date; emails stored before this show the
+  order's own "received" time (`DD.MM HH:MM`) instead. Owner to check on the dashboard.
 - [x] **Cleanup "Delete all now" — 2026-11-10.** A run that deleted nothing read like a failure:
   the result now says how many drafts are ours but under 2 days old and how many are other
   people's (never touched), and a busy/not-run press says so. Operator: the dashboard button

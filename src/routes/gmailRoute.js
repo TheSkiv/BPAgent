@@ -642,6 +642,7 @@ async function pollAndProcessEmails({ max, query }) {
         saveEmailData(plate, {
           from:        email.from,
           subject:     email.subject,
+          date:        email.date ? new Date(email.date).toISOString() : '',
           body:        email.body,
           messageId:   email.id,
           attachments: email.attachments || [],

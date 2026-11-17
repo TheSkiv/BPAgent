@@ -232,7 +232,8 @@ app.get('/pipeline', (req, res) => {
     orderStore.syncFromExcel();
     const { queue, done } = orderStore.queueAndDone();
     // A PRK is for today or tomorrow: yesterday's trucks whose PRK still waits for Pateikti or
-    // for its dispatch email stay on the desk until they are finished.
+    // for its dispatch email stay on the desk until they are finished — or until the morning
+    // close (src/core/staleTrucks.js isCarried — keep the two filters alike).
     const yesterday = orderStore.daysAgo(1);
     const carried = orderStore.listOrders(yesterday)
       .filter(o => (['drafted', 'submitted'].includes(o.state) && o.docs?.PRK?.number) || o.state === 'to_print');
@@ -941,6 +942,13 @@ async function shiftTick() {
 }
 setInterval(shiftTick, 60 * 1000);
 setTimeout(shiftTick, 10 * 1000);   // and right after start
+
+// Yesterday's unfinished trucks leave the desk each morning unless ordered for a later day
+// (owner, 2026-11-17) — src/core/staleTrucks.js. Its own timer: not tied to the shift hours.
+const staleTrucks = require('./core/staleTrucks');
+const staleTick = () => { try { staleTrucks.morningTick(); } catch (err) { console.error('Morning close:', err.message); } };
+setInterval(staleTick, 60 * 1000);
+setTimeout(staleTick, 15 * 1000);
 
 // Mail is checked by the server itself (operator, 2026-11-10 — reverses D1): every
 // MAIL_CHECK_MINUTES (default 5; 0 turns it off), round the clock, because a check reads today's

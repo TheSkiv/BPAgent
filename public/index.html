@@ -760,7 +760,9 @@
         const d = await res.json();
         if (d.error) { $('modalBodyText').textContent = t(d.error); return; }
         $('modalSubject').textContent = d.subject || o.subject || '';
-        $('modalFrom').textContent = d.from || '';
+        // When the email arrived: its own date (cached since 2026-11-17), else the order's "received".
+        const sentAt = d.date && !isNaN(new Date(d.date)) ? new Date(d.date).toLocaleString('lt-LT', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : (o.received || '');
+        $('modalFrom').textContent = [d.from || '', sentAt].filter(Boolean).join(' · ');
         $('modalBodyText').textContent = (d.body || '').trim() || t('(empty email)');
         $('modalAttachments').innerHTML = (d.attachments || []).map(a =>
           `<a class="btn small" target="_blank" rel="noopener" href="/download-attachment?messageId=${encodeURIComponent(d.messageId)}&attachmentId=${encodeURIComponent(a.attachmentId)}&filename=${encodeURIComponent(a.filename || 'attachment')}">${esc(a.filename || t('attachment'))}</a>`).join('');
