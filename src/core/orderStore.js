@@ -420,6 +420,18 @@ function setDispatchSent(id, info, { date } = {}) {
   return order;
 }
 
+// The PRK whose PDF the automatic fetch has already taken (number only — the PDF stays in memory,
+// D10). A restart empties that memory; without this mark every restart fetched them all again.
+function setPrkPdfFetched(id, number, { date } = {}) {
+  date = date || dateOf(id);
+  const db    = load(date);
+  const order = db.orders.find(o => o.id === id);
+  if (!order) return null;
+  order.prkPdfFetched = number;
+  save(db, date);
+  return order;
+}
+
 // Gross kg of PortSystem drafts filed against a release and not yet done — today's and
 // yesterday's orders (a PRK is for today or tomorrow). Once an order is done its truck is loaded
 // and the release list's "left" takes it off itself.
@@ -617,6 +629,6 @@ module.exports = {
   ensureOrder, listOrders, getOrder, findByPlate, activeOrderForPlate,
   setState, attachDocument, syncFromExcel, queueAndDone, normalizePlate,
   pendingConfirmations, approveOrder, rejectOrder, applyToMessage, applyToSender,
-  nextReadyNonBulk, updateOrderFields, setUnloading, changePlate, plateAmendResult, markWeightAmend, weightAmendResult, prkNumbersFiled, supersedeDraft, setOurDraftStatus, setLoadsFrom, pendingReleaseKg, setDispatchSent,
+  nextReadyNonBulk, updateOrderFields, setUnloading, changePlate, plateAmendResult, markWeightAmend, weightAmendResult, prkNumbersFiled, supersedeDraft, setOurDraftStatus, setLoadsFrom, pendingReleaseKg, setDispatchSent, setPrkPdfFetched,
   markFailure, requeue, AUTO_RETRY_LIMIT, dateOf, daysAgo, setPrinted, isFileable, setLoadedWeight,
 };

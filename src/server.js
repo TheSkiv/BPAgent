@@ -860,7 +860,7 @@ const inShift = () => { const h = new Date().getHours(); return h >= AUTO_FILE_H
 const prkPrinted = o => !!o.printedAt || (o.printedParts || []).includes('prk');
 function needsPrkPdf(o) {
   const number = o.docs?.PRK?.number;
-  if (!number || dispatchPdfs.get(o.id)?.number === number) return false;
+  if (!number || dispatchPdfs.get(o.id)?.number === number || o.prkPdfFetched === number) return false;
   if (o.bulk) {
     const status = String(o.docs.PRK.status || '');
     return !prkPrinted(o) && o.state !== 'cancelled'
@@ -889,6 +889,7 @@ async function prepareDispatches() {
       const number = o.docs.PRK.number;
       const pdf = await withAutomation(page, () => prkPdf.fetchPrkPdf(page, number));
       dispatchPdfs.set(o.id, { number, filename: pdf.filename, buffer: pdf.buffer });
+      orderStore.setPrkPdfFetched(o.id, number);
       console.log(o.bulk
         ? `PRK ready to print: ${o.plate} ${number} (${o.docs.PRK.status}; PDF in memory)`
         : `Dispatch email ready: ${o.plate} ${number} (PDF in memory, for Send and for printing)`);
@@ -1426,7 +1427,6 @@ app.post('/lots/company', (req, res) => {
   }
 });
 
-// Our own release book (releaseBook.js): add / change a release by hand, set its vessel, remove it.
 app.post('/lots/company/not-buyer', (req, res) => {
   try {
     owners.setNotBuyer(req.body?.company, !!req.body?.notBuyer);
@@ -1436,6 +1436,7 @@ app.post('/lots/company/not-buyer', (req, res) => {
   }
 });
 
+// Our own release book (releaseBook.js): add / change a release by hand, set its vessel, remove it.
 app.post('/releases/save', (req, res) => {
   try {
     const b = req.body || {};

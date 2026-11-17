@@ -1069,6 +1069,12 @@ Send and the KIPIS MFA code.
   not on disk (D10 stands); after a server restart Print fetches it from KIPIS as before.
   Live: MLL364//RZ814's PRK (a colleague's 261112-006321-PRK) was fetched the minute it was seen;
   bulk: NCS165//UY124's 261112-007076-PRK (made by a person, Patvirtintas) fetched in the same tick.
+  - 2026-11-17 fix (owner: "pulling it every time, even for PRKs already pulled"): after every
+    restart (12 on 2026-11-12 alone) the memory was empty, so the next tick fetched every unprinted
+    PRK of today and yesterday again — bulk ones that were never printed through PortSystem stayed
+    on that list for two days. The order now records `prkPdfFetched` (the number only, D10 stands)
+    and the automatic fetch skips it; the email preview and Print still fetch on demand after a
+    restart. A new PRK number on the order is fetched again.
 - [x] **S47. One truck on two važtaraščiai is one order — 2026-11-12 (owner).** MOB272//PS118's
   email had Važtaraštis-46 (8 t) and -47 (16 t), both TRGAMSU600. The model returned one order per
   waybill, and the waybill-sum check (MLL371, 2026-11-10) only ran for exactly one order, so the
