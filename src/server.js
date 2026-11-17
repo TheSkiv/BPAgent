@@ -1387,7 +1387,7 @@ app.get('/lots/data', async (req, res) => {
   }
   const companies = [...companyNames].sort().map(company => {
     const { buyer, auto } = owners.buyerFor(company, releases);
-    return { company, buyer, auto, seller: owners.sellerFor(company), selfLoader: owners.isSelfLoader(company), receiverCountry: owners.receiverCountryFor(company) };
+    return { company, buyer, auto, seller: owners.sellerFor(company), selfLoader: owners.isSelfLoader(company), receiverCountry: owners.receiverCountryFor(company), notBuyer: owners.isNotBuyer(company) };
   });
 
   res.json({
@@ -1401,7 +1401,7 @@ app.get('/lots/data', async (req, res) => {
     warnings,
     attention: {
       lots:      vessels.filter(v => v.listed).reduce((n, v) => n + v.unconfirmed, 0),
-      companies: companies.filter(c => !c.buyer && !c.seller && !c.selfLoader).length,
+      companies: companies.filter(c => !c.buyer && !c.seller && !c.selfLoader && !c.notBuyer).length,
     },
   });
 });
@@ -1427,6 +1427,15 @@ app.post('/lots/company', (req, res) => {
 });
 
 // Our own release book (releaseBook.js): add / change a release by hand, set its vessel, remove it.
+app.post('/lots/company/not-buyer', (req, res) => {
+  try {
+    owners.setNotBuyer(req.body?.company, !!req.body?.notBuyer);
+    res.json({ status: 'ok' });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.post('/releases/save', (req, res) => {
   try {
     const b = req.body || {};

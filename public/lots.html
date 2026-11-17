@@ -89,6 +89,7 @@
       <thead><tr><th>Company</th><th>Buyer in the release lists</th><th>Buys from</th><th>Own cargo</th><th title="Put on the PRK (Gavėjas → Valstybė) when KIPIS requires it and the lot leaves it empty">Receiver country</th><th></th></tr></thead>
       <tbody id="companies"></tbody>
     </table>
+    <div id="notBuyers"></div>
   </section>
 
   <section class="card">
@@ -172,7 +173,7 @@
         + `</select></td>
       <td><input type="checkbox" class="self"${c.selfLoader ? ' checked' : ''} /></td>
       <td><input class="country" placeholder="—" value="${esc(c.receiverCountry)}" style="width:90px" /></td>
-      <td><button class="save-company">${t('Save')}</button> <span class="hint company-status"></span></td>
+      <td style="white-space:nowrap"><button class="save-company">${t('Save')}</button> <button class="plain not-buyer" title="${esc(t('Not a buyer — the terminal, a stevedore or a warehouse we work with. Hides it from this list.'))}">✕ ${t('Not a buyer')}</button> <span class="hint company-status"></span></td>
     </tr>`;
   }
 
@@ -195,7 +196,13 @@
       + (other.length
         ? `<details style="margin-top:12px"><summary>${t('Other vessels ({n}) — not in the stock or release lists', { n: other.length })}</summary>${other.map(vesselCard).join('')}</details>`
         : '');
-    document.getElementById('companies').innerHTML = data.companies.map(companyRow).join('');
+    document.getElementById('companies').innerHTML = data.companies.filter(c => !c.notBuyer).map(companyRow).join('');
+    const notBuyers = data.companies.filter(c => c.notBuyer);
+    document.getElementById('notBuyers').innerHTML = notBuyers.length
+      ? `<details style="margin-top:12px"><summary>${t('Not buyers ({n}) — terminal, stevedores, warehouses', { n: notBuyers.length })}</summary>
+          <table style="margin-top:6px"><tbody>${notBuyers.map(c => `<tr data-company="${esc(c.company)}"><td>${esc(c.company)}</td>
+            <td style="text-align:right"><button class="plain undo-not-buyer">${t('Is a buyer after all')}</button></td></tr>`).join('')}</tbody></table></details>`
+      : '';
     const relNo = r => (r.numbers || []).map(n => n.value).join(' / ');
     const vesselCell = r => !r.fromBook ? esc(r.vessel)
       : `<select class="rel-vessel" data-nr="${esc(relNo(r))}"><option value="">${t('— from stock —')}</option>`
@@ -234,7 +241,20 @@
     }
   });
 
+  document.getElementById('notBuyers').addEventListener('click', async e => {
+    if (!e.target.matches('button.undo-not-buyer')) return;
+    await post('/lots/company/not-buyer', { company: e.target.closest('tr').dataset.company, notBuyer: false });
+    await load();
+  });
+
   document.getElementById('companies').addEventListener('click', async e => {
+    if (e.target.matches('button.not-buyer')) {
+      const company = e.target.closest('tr').dataset.company;
+      if (!confirm(t('Mark {company} as not a buyer? It leaves this list, and its orders are not filed until you name the company the truck loads for.', { company }))) return;
+      await post('/lots/company/not-buyer', { company, notBuyer: true });
+      await load();
+      return;
+    }
     if (!e.target.matches('button.save-company')) return;
     const tr = e.target.closest('tr');
     const status = tr.querySelector('.company-status');

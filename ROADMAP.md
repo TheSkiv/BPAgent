@@ -464,6 +464,12 @@ Principle: **AI reads and proposes, code decides and acts.** Every human step st
     NR385 had a hand-filed VZT the PRK-only check missed). Axan: EASTERN VANQUISH's lot has no
     storage left in KIPIS, while the Yara report shows 126 t and Baltic Agro's release 102 t —
     to check with Yara / the terminal.
+  - 2026-11-17: **"Not a buyer"** per company (operator: the terminal, stevedores and
+    warehouses mail us but buy nothing; "Terminalas" was listed as a company to set). It is a
+    setting (`notBuyer` in `owners.json`), not a delete, because the list is rebuilt from today's
+    order senders. Marked companies fold into a "Not buyers" list with an undo, do not count
+    toward "companies to set", and their orders stop (`resolveOrder`) until the truck's real
+    company is named on the dashboard. `POST /lots/company/not-buyer`.
 
 ### To do — less operator interaction (audit 2026-11-10, in order)
 From a full read of the code with one goal: the operator touches the system only for Pateikti,

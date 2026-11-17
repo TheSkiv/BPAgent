@@ -163,6 +163,7 @@ const releaseKey = r => [r.seller, r.buyer, r.vessel, r.product].join('|');
 // before deciding a truck still fits.
 async function resolveOrder({ company, cargo, grossKg }, ownLotsOf, pendingKgFor = () => 0) {
   if (!company) return { stop: 'the order has no company — name the sender on the dashboard' };
+  if (isNotBuyer(company)) return { stop: `${company} is marked "not a buyer" on the Lots page — name the company the truck loads for on the dashboard` };
 
   let releases = [];
   try { releases = await fetchReleases(); } catch (err) { return { stop: `release lists unreachable (${err.message})` }; }
@@ -243,11 +244,28 @@ function setCompany(company, { buyer, seller, selfLoader, receiverCountry }) {
   const c = loadConfig();
   seller = String(seller || '').trim();
   if (seller && !c.sellers.some(s => s.name === seller)) throw new Error(`Unknown seller: ${seller}`);
-  c.companies[company] = { buyer: String(buyer || '').trim(), seller, selfLoader: !!selfLoader, receiverCountry: String(receiverCountry || '').trim() };
+  const notBuyer = !!(c.companies[company] || {}).notBuyer;
+  c.companies[company] = { buyer: String(buyer || '').trim(), seller, selfLoader: !!selfLoader, receiverCountry: String(receiverCountry || '').trim(), ...(notBuyer ? { notBuyer } : {}) };
   const e = c.companies[company];
-  if (!e.buyer && !e.seller && !e.selfLoader && !e.receiverCountry) delete c.companies[company];
+  if (!e.buyer && !e.seller && !e.selfLoader && !e.receiverCountry && !e.notBuyer) delete c.companies[company];
   saveConfig(c);
   return c.companies[company] || null;
 }
 
-module.exports = { loadConfig, fetchReleases, resolveOrder, releaseKey, buyerFor, sellerFor, receiverCountryFor, isSelfLoader, setCompany, releaseMatches, sameCompany };
+// A company that mails us but buys nothing — the terminal, stevedores, warehouses we work with
+// (operator, 2026-11-17). Kept as a setting because the Lots page lists every sender of today's
+// orders: deleting the row would bring it back with the next email.
+const isNotBuyer = company => !!(loadConfig().companies[company] || {}).notBuyer;
+
+function setNotBuyer(company, notBuyer) {
+  company = String(company || '').trim();
+  if (!company) throw new Error('Missing company');
+  const c = loadConfig();
+  const e = { ...(c.companies[company] || {}) };
+  if (notBuyer) e.notBuyer = true; else delete e.notBuyer;
+  if (!e.buyer && !e.seller && !e.selfLoader && !e.receiverCountry && !e.notBuyer) delete c.companies[company];
+  else c.companies[company] = e;
+  saveConfig(c);
+}
+
+module.exports = { loadConfig, fetchReleases, resolveOrder, releaseKey, buyerFor, sellerFor, receiverCountryFor, isSelfLoader, isNotBuyer, setCompany, setNotBuyer, releaseMatches, sameCompany };
