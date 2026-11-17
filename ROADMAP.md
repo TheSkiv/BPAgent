@@ -714,6 +714,72 @@ Send and the KIPIS MFA code.
   "UAB Baltic Agro, Pramonės 11, Pakruojis" opens as place / address / extra in the CMR window
   (only when the address and extra fields are empty, so a layout the operator saved is kept).
   Still different from Avilda: box 21 prints "KLAIPĖDA" (Avilda "KLAIPEDA").
+  **2026-11-16 — one set of formatting rules for the whole sheet** (owner: "more consistent and
+  generally more professional"; not yet looked at by the owner, server not restarted). Found on
+  zoomed renders: a long sender line ran into the title block; lines of one box shrank to
+  different sizes; a 4th/5th goods line was crossed by the ruled lines; small labels overlapped
+  each other and the next box number; stat. number and gross weight sat on different heights.
+  `cmrPdf.js` now draws by named rules — every value 9.5 pt, 18 px inside its box, 5 px above
+  its rule; a box too full is set smaller as a whole (not under 7 pt) and nothing leaves its
+  box; labels one size and leading, fitted to their column; three line weights. Goods: the count
+  under box 6, every description line from one edge under box 7 (this replaces Avilda's
+  staggered indents), long lines run on to the next row, ruled lines only below the text; stat.
+  number and gross weight on the first row. Box 16 carrier left-aligned like every other box
+  (was centred); box 3's third row lines up with the two above; a long box 5 list wraps to
+  three short lines. `cmr.js`: bulk first line is "BIRIOS NPK TRĄŠOS" (was "Birios npk
+  trąšos (palaidas)"); a remembered product line takes the truck's own bag size (none for
+  bulk); names and addresses are tidied ("g.4" → "g. 4", comma spacing). Reprints of older
+  CMRs are drawn by the new rules too. Checked on B111601, a bulk sample and a long-text sample.
+  **2026-11-16 (later) — checked against the office's own CMRs in the mailbox** (owner: compare
+  with the CMR PDFs sent from terminal@bpa.lt and adjust). Read: the Avilda PDFs and scans of
+  2026-11-04…12 — Yara → Baltic Agro (NORDLAND NPK 10-24-24, bagged: DJ0411-1, D110502/04,
+  A111101, DJ1111-1, D121102/06) and Helm → Rotogran (ULSAN ammonium sulphate, bulk: G1110-02,
+  DJ1211-5). The end-of-day "SULFATAS" scans are Agrokoncernas važtaraščiai, not CMRs. Changed:
+  - *Corner number* — it was drawn 10 pt from the paper's edge, inside the strip printers leave
+    blank, so it did not come out on paper. The whole form now sits 13 px lower (`TOP` in
+    `cmrPdf.js`), as Avilda prints it, and the number is 29 pt from the edge. New format (owner):
+    **AI + YYMMDD + "-" + series**, e.g. AI261116-01 (`settings.prefix` "AI", `nextNumber`; the
+    next number follows the day's highest).
+  - *Loading address follows the terminal the dispatch email goes to* (**owner's rule,
+    2026-11-16**): KKT — Perkėlos g. 8, Ro-Ro — Minijos g. 180 (`settings.loading`; the place name
+    is "Klaipėdos konteinerių terminalas" for both). It is fixed in `config/cmr.json`: printing
+    a CMR no longer saves the loading place (an edit in the window applies to that CMR only). A
+    per-release address, tried earlier the same day, was removed. The office's own CMRs do not
+    all follow the rule: ULSAN AS for Rotogran (emailed to KKT) says Minijos g. 180, and NORDLAND
+    NPK 10-24-24 said Perkėlos g. 8 while `terminals.js` routed it to Ro-Ro. **Owner, same
+    day: NORDLAND NPK 10-24-24 is KKT** — added to `KKT_RULES` (vessel NORDLAND + cargo
+    10-24-24), so its dispatch emails now go to the KKT list, its CMR prints Perkėlos g. 8 with
+    1 paper copy, and KKT gets the CMR by email. The Rotogran difference stands: the rule wins.
+  - *Bulk* as the office writes it: the release number as the mark under box 6 (Helm; a first
+    goods line that is only a number is drawn there), then "Bulk (birios trąšos) - <product>",
+    no Netto line; box 13 "Cargo not damaged/Krovinys nepažeistas" (`settings.instructionsBulk`).
+    This replaces the morning's "BIRIOS TRĄŠOS". Bagged lines are unchanged (owner's 2026-11-13
+    style; Avilda writes "40 big-bags- trąšos …" on one line).
+  - *Box 20* is now filled and editable: "Reiso Nr. / Shipment No.: S-…" from Baltic Agro's order
+    email (`shipmentFromText`; only the number is taken; with several in one email, the one above
+    the truck's plates). `/cmr/draft` reads the email text for every truck for this.
+  - *Box 3*: an unloading place that is only a street address on a release's truck ("Taikos pr.
+    108B, LT-51165 Kaunas") prints the buyer on the first row and the address under it.
+  - *Saved from those CMRs* (`config/cmr.json`): Helm's sender (HELM AG, Nordkanalstrasse 28,
+    20097 Hamburg, Germany) — closes "Helm's sender has to be typed once"; Yara's lines in the
+    office's order (company code last); release 282211 → UAB Rotogran (code 305636126, Taikos pr.
+    108B, Kaunas); release 620860207 / 697212762 / 30289933 → UAB Baltic Agro
+    (Pramonės 11, Pakruojis as the fallback place); customs codes 31052090
+    (YaraMila NPK 10-24-24) and 31022100 (ammonium sulphate); product lines "YaraMila NPK
+    10-24-24(7), 600 kg BB (UKI)" and "Amonio sulfato trąšos (Granuliuotos)".
+  Checked without printing (nothing written to the register): KUT281/OB089 and NND844/ID598
+  pre-fill box for box like Avilda's D121106 and the Rotogran CMRs, apart from the choices above
+  and box 21 "KLAIPĖDA". Not known from the mail: Urea's and Axan's customs codes, Helm's other
+  buyers. Not yet printed on paper with the new number position.
+
+  **2026-11-17 — the CMR file is the CMR alone, 1 copy (owner).** Owner: check that the CMR PDF
+  no longer includes the PRK and holds 1 copy. It did not: **Print CMR** (`POST /cmr/print`)
+  returned CMR × 5 (Ro-Ro) / × 1 (KKT) followed by the PRK. Now it returns only the CMR
+  (`sendPack(…, 'transport')`), and `cmr.copiesOf` gives 1 copy of everything for every terminal,
+  so the Print step's **Važtaraštis / CMR** and the truck window's **Print pack** also hold 1 copy
+  of the CMR / važtaraštis (Print pack still adds the PRK × 1; the PRK button prints it alone).
+  More paper copies (Ro-Ro needs 5) are set in the print dialog. Dashboard texts and LT
+  translations changed with it. This replaces the 2026-11-11 "Ro-Ro 5 / KKT 1" rule above.
 - [x] **S29. Print pack, CMR to KKT by email, truck log — built 2026-11-11 (owner's request).**
   Owner's rules: CMR — Ro-Ro **5 paper copies**, KKT **1** (our archive) and KKT also gets it **by
   email**; PRK — **1** copy for our archive, **2** for bulk (one goes to the driver); print the CMR
@@ -1219,6 +1285,35 @@ Send and the KIPIS MFA code.
   prompt also names this layout. Checked on both emails (24 000 kg) and across the 727 cached
   emails (the bare-number rule speaks in 95, agreeing with the written weight where there is one).
   Not yet seen on a new email.
+- [x] **S64. A truck goes on the list of the day its email gives — 2026-11-16 (owner: "these are
+  for today and are not on the list").** Baltic Fert's email of Friday 13.11 listed
+  "MFJ895/LM849 … 11.16" and "LMT403/MM104 … 11.16": Monday trucks. They were filed as Friday
+  trucks, Monday's 06:44 cleanup deleted both drafts as "2+ days old", and Monday's email changing
+  LMT403 to OBF470 was read as "not a truck order" (log line only). Four changes:
+  1. **Load day** (`gmailRoute.loadDay`, no model): a date ending the truck's own line —
+     "11.16" (month.day, day.month tried too), "18.11.2026", "2026-11-18" — after today and at most
+     10 days ahead puts the truck in `data/scheduled_trucks.json` instead of on today's list. On
+     its day the first mail check takes it through the normal intake. An email naming a waiting
+     truck again moves its day; a same-company truck for the same day sharing a plate replaces it
+     (as S59). The dashboard's mail line lists waiting trucks, each with **To today**
+     (`POST /gmail/held/today`) — to prepare a PRK the day before, or when the day was misread.
+  2. **Cleanup counts working days** (`orderStore.workdaysAgo`, RULES.md Rule 7.3 updated): a
+     Friday draft now stays until Tuesday.
+  3. **Change emails are read**: the prompt's "corrections are not orders" rule excepts an email
+     that changes the truck / plates / driver. And an email from a confirmed sender that is still
+     not read as an order but names a plate we do not have shows on the dashboard's mail line
+     until the plate is known or the day ends (kept in memory, lost on a restart).
+  4. **Quoted history is not ordered again**: when a reply's own part names trucks, trucks found
+     only in the email quoted under it are dropped (Friday's reply had re-created four trucks of
+     11.12 and 11.13). What is sent to the model is unchanged.
+  Checked: 11 date cases; both real emails read twice (Friday's → two trucks for 2026-11-16;
+  Monday's → relevant, LMT403 + OBF470). Live 2026-11-16 13:44: Friday's two trucks seeded as
+  waiting, released onto the list, Monday's email changed LMT403//MM104 → OBF470//MM104; both
+  closed at once by the terminal's own emails (a colleague had filed them by hand) — so no draft
+  of ours. Not yet seen: a truck held overnight by itself, the dashboard lines (owner to check),
+  a Friday draft surviving a Monday cleanup.
+  **Decided (owner, 2026-11-16): on its own day.** A truck dated tomorrow appears tomorrow; to
+  prepare its PRK the afternoon before, the operator clicks **To today**.
 - [x] **S48. "DAP is almost never caught as cargo" — 2026-11-12 (owner).** Checked: the UHB
   "Release 291568 DAP" email (126477) extracts DAP + BULK for all 4 trucks, alone and in its real
   batch (126466–126470, twice); every DAP order's Excel row says DAP/BULK (the 2026-11-12 ones

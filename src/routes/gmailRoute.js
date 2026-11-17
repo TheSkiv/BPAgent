@@ -70,6 +70,116 @@ const orderStore = require('../core/orderStore');
 const releaseBook = require('../core/releaseBook');
 const { ensureOrder } = orderStore;
 const { saveEmailData, getEmailData } = require('../core/emailCache');
+const fs   = require('fs');
+const path = require('path');
+const { todayString } = require('../core/dateManager');
+
+// ── S64 (owner, 2026-11-16): a truck goes on the list of the day written next to its plates ──
+// Baltic Fert wrote "MFJ895/LM849 Maksim Kyryliuk    11.16" on Friday the 13th — a Monday truck.
+// Filed as a Friday truck, its draft went with Monday's cleanup and Monday's list never had it.
+// Fixed rules on the email's own text, no model.
+
+// The email's new part: up to the earlier email quoted under it (Outlook's "From: … Sent: …"
+// block, "-----Original Message-----", "> " lines, "… wrote:").
+function newPart(body) {
+  const lines = stripHtml(body || '').split(/\r?\n/);
+  const head = /^\s*[*_]*\s*(From|Nuo|Siuntėjas|Von)\s*[*_]*\s*:/i;
+  const sent = /^\s*[*_]*\s*(Sent|Išsiųsta|Date|Data|Gesendet)\s*[*_]*\s*:/i;
+  const cut = lines.findIndex((l, i) => /^\s*>/.test(l) || /(wrote|rašė):\s*$/i.test(l) || /^\s*-{2,}\s*(Original|Forwarded)/i.test(l)
+    || (head.test(l) && lines.slice(i + 1, i + 4).some(x => sent.test(x))));
+  return (cut >= 0 ? lines.slice(0, cut) : lines).join('\n');
+}
+const squash = s => String(s || '').replace(/[^\p{L}\d]/gu, '').toUpperCase();
+const ymd = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+// The day that ends the truck's own line — "11.16" (month.day; day.month is tried too) or a full
+// date — when it is after today and at most 10 days ahead. Anything else → null: the truck is
+// for today, as before. Two different days that both fit → not sure, null.
+function loadDay(plates, email, now = new Date()) {
+  const today = ymd(now);
+  const last = new Date(now); last.setDate(last.getDate() + 10);
+  const days = new Set();
+  for (const line of newPart(email.body).split('\n')) {
+    const sq = squash(line);
+    if (!plates.some(p => sq.includes(squash(p)))) continue;
+    const t = line.trim();
+    const iso = t.match(/(?<!\d)(20\d\d)[.\-/](\d{1,2})[.\-/](\d{1,2})\.?$/);
+    const lt  = !iso && t.match(/(?<![\d.,:])(\d{1,2})\.(\d{1,2})\.(20\d\d)\.?$/);
+    const short = !iso && !lt && t.match(/(?<![\d.,:])(\d{1,2})\.(\d{1,2})\.?$/);
+    const tries = iso ? [[+iso[1], +iso[2], +iso[3]]] : lt ? [[+lt[3], +lt[2], +lt[1]]]
+      : short ? [[0, +short[1], +short[2]], [0, +short[2], +short[1]]] : [];
+    for (const [y, m, d] of tries) {
+      for (const year of y ? [y] : [now.getFullYear(), now.getFullYear() + 1]) {
+        const dt = new Date(year, m - 1, d);
+        if (dt.getMonth() !== m - 1 || dt.getDate() !== d) continue;
+        if (ymd(dt) > today && ymd(dt) <= ymd(last)) days.add(ymd(dt));
+      }
+    }
+  }
+  return days.size === 1 ? [...days][0] : null;
+}
+
+// Trucks waiting for their day: [{ date, plate, order, email, heldAt }]. On that day the mail
+// check takes them through the normal intake, as if their email had just arrived.
+const HELD_FILE = path.resolve(__dirname, '../../data/scheduled_trucks.json');
+function loadHeld() { try { return JSON.parse(fs.readFileSync(HELD_FILE, 'utf8')); } catch { return []; } }
+function saveHeld(list) { fs.writeFileSync(HELD_FILE, JSON.stringify(list, null, 1)); }
+const domainOf = from => (String(from || '').match(/<([^>]+)>/) || [, from || ''])[1].trim().toLowerCase().split('@')[1] || '';
+
+// Puts a truck on the waiting list; returns what happened, for the log. A truck already waiting
+// keeps its place (the sender may move its day). A truck from an earlier email of the same
+// company, for the same day, sharing a plate with this one, is the same truck changed — as S59.
+function holdTruck(day, order, email) {
+  const held = loadHeld();
+  const plate = order.plates.join('//');
+  const mine = order.plates.map(squash);
+  const same = held.find(h => squash(h.plate) === squash(plate));
+  if (same) {
+    if (same.date === day) return `${plate} already waits for ${day}`;
+    const was = same.date;
+    same.date = day;
+    saveHeld(held);
+    return `${plate} moved from ${was} to ${day}`;
+  }
+  const keep = { id: email.id, from: email.from, subject: email.subject, date: email.date, body: email.body,
+    attachments: email.attachments || [], attachmentText: email.attachmentText || '' };
+  const near = held.filter(h => h.date === day && h.email.id !== email.id && domainOf(h.email.from) === domainOf(email.from)
+    && h.order.plates.some(p => mine.includes(squash(p))));
+  if (near.length === 1) {
+    const was = near[0].plate;
+    const filled = Object.fromEntries(Object.entries(order).filter(([, v]) => v !== '' && v != null));
+    Object.assign(near[0], { plate, order: { ...near[0].order, ...filled }, email: keep, changedFrom: was });
+    saveHeld(held);
+    return `${was} changed to ${plate}, waits for ${day}`;
+  }
+  held.push({ date: day, plate, order, email: keep, heldAt: new Date().toISOString() });
+  saveHeld(held);
+  return `${plate} waits for ${day}`;
+}
+
+// Order emails from a confirmed sender that were not read as an order although they name a plate
+// we do not have (2026-11-16: Baltic Fert's "one truck's data changed" email, read as "not a truck
+// order", was only a line in the server log). Shown on the dashboard until the plate is known or
+// the day ends; kept in memory only.
+let unread = { day: '', list: [] };
+function knownPlates() {
+  const all = [...orderStore.listOrders(), ...orderStore.listOrders(orderStore.daysAgo(1))]
+    .flatMap(o => [...String(o.plate || '').split(/\/+/), ...(o.previousPlates || [])])
+    .concat(loadHeld().flatMap(h => h.order.plates));
+  return all.map(squash).filter(Boolean);
+}
+function noteUnread(email) {
+  const known = knownPlates().join('|');
+  const plates = extractPlates(`${email.subject || ''}\n${newPart(email.body)}\n${email.attachmentText || ''}`).filter(p => !known.includes(squash(p)));
+  if (!plates.length) return;
+  if (unread.day !== todayString()) unread = { day: todayString(), list: [] };
+  if (!unread.list.some(u => u.id === email.id)) unread.list.push({ id: email.id, subject: email.subject, from: senderOf(email.from), plates: plates.slice(0, 6) });
+}
+function unreadNow() {
+  if (unread.day !== todayString()) return [];
+  const known = knownPlates().join('|');
+  return unread.list.filter(u => u.plates.some(p => !known.includes(squash(p))));
+}
 
 // A swapped truck (owner, 2026-11-11): Linas Agro sent važtaraštis LAV00110184 for NGZ189//ZG485,
 // then an *updated* LAV00110184 for LTK202//TK202 — same load, the truck changed — and both became
@@ -430,6 +540,20 @@ async function pollAndProcessEmails({ max, query }) {
       ext.orders = kept;
     });
 
+    // S64: a reply that names trucks of its own does not order the trucks of the emails quoted
+    // under it again. Baltic Fert's reply of 2026-11-13 (two trucks for the 16th) re-created the
+    // four trucks of 11.12 and 11.13 from its quoted history. A truck found only in the quoted
+    // part is dropped when the email's own part (subject, new text, attachments) names another.
+    keptEmails.forEach((email, k) => {
+      const ext = extractions[k];
+      if (!ext?.relevant || ext.orders.length < 2) return;
+      const own = squash(`${email.subject || ''}\n${newPart(email.body)}\n${email.attachmentText || ''}`);
+      const mine = ext.orders.filter(o => o.plates.some(p => own.includes(squash(p))));
+      if (!mine.length || mine.length === ext.orders.length) return;
+      console.log(`Quoted history: "${email.subject}" — ${ext.orders.filter(o => !mine.includes(o)).map(o => o.plates.join('/')).join(', ')} only in the quoted earlier email, not ordered again`);
+      ext.orders = mine;
+    });
+
     // A second look, one email at a time. In a batch of 10 the model judged UHB's "Release 291568
     // DAP" emails "not a truck order" three times (2026-11-10) — their loading table listed
     // JSB303/IA973 and NEZ584/ZB927, which it finds every time when the email is read alone. So an
@@ -452,6 +576,7 @@ async function pollAndProcessEmails({ max, query }) {
           } else {
             console.warn(`Extraction: "${email.subject}" from ${email.from} has plate-like numbers (${plates.slice(0, 4).join(', ')}) but is not read as a truck order — check it`);
             results[kept[k].ri].possiblyMissed = plates.slice(0, 4);
+            if (isConfirmed(email.from) && senderOf(email.from) !== PRK_TERMINAL_SENDER) noteUnread(email);
           }
         } catch (err) {
           console.warn(`Extraction: re-reading "${email.subject}" failed — ${err.message}`);
@@ -600,6 +725,22 @@ async function pollAndProcessEmails({ max, query }) {
       }
     });
 
+    // S64: trucks that waited for today go first, as if their email had just arrived — a new
+    // email changing one of them (S59) then finds it on the list.
+    const waiting = loadHeld();
+    const due = waiting.filter(h => h.date <= todayString());
+    if (due.length) {
+      saveHeld(waiting.filter(h => h.date > todayString()));
+      for (const h of due.reverse()) {
+        const ri = results.push({ id: h.email.id, subject: h.email.subject, from: h.email.from, date: h.email.date, body: h.email.body,
+          plates: [], driver: '', cargo: '', status: 'no_plates', skipReason: '' }) - 1;
+        kept.unshift({ email: h.email, ri });
+        extractions.unshift({ relevant: true, orders: [{ ...h.order, released: h }] });
+        console.log(`Load day: ${h.plate} waited for ${h.date} ("${h.email.subject}") — on today's list now`);
+      }
+    }
+    let heldNow = 0;
+
     // 4) Persist each email's orders into today's Excel.
     for (let k = 0; k < kept.length; k++) {
       const { email, ri } = kept[k];
@@ -614,6 +755,7 @@ async function pollAndProcessEmails({ max, query }) {
 
       const savedPlates   = [];
       const skippedPlates = [];
+      const heldPlates    = [];
       const drivers       = [];
 
       for (const order of ext.orders) {
@@ -626,6 +768,14 @@ async function pollAndProcessEmails({ max, query }) {
         // from the same company names a truck we already have, with more plates or another
         // trailer (we asked for the trailer, they sent it). That truck takes the new plates; its
         // PRK draft is corrected in KIPIS by the server. Never a truck already done / cancelled.
+        const day = !order.released && loadDay(order.plates, email);
+        if (day) {
+          console.log(`Load day: ${holdTruck(day, order, email)} ("${email.subject}")`);
+          heldPlates.push(`${plate} → ${day}`);
+          heldNow++;
+          continue;
+        }
+
         const fix = plateCorrectionFor(order.plates, email.from);
         if (fix) {
           const r = applyPlateChange(fix.id, plate, { actor: 'email', why: `"${email.subject}"` });
@@ -686,6 +836,9 @@ async function pollAndProcessEmails({ max, query }) {
             });
           }
           // S55: where it unloads — from the model, else a labelled place in the email / attachments.
+          if (tracked && order.released && !(tracked.history || []).some(h => /waited for its day/.test(h.detail || ''))) {
+            orderStore.setState(tracked.id, tracked.state, { actor: 'intake', detail: `waited for its day: the email of ${formatReceived(email.date)} gives ${order.released.date}${order.released.changedFrom ? `; the sender changed ${order.released.changedFrom} to ${plate}` : ''}` });
+          }
           const unloading = order.unloading || deliveryFromText(`${stripHtml(email.body || '')}\n${email.attachmentText || ''}`);
           if (tracked && unloading) orderStore.setUnloading(tracked.id, unloading);
           // Only a confirmed sender's email may replace another truck (senders are spoofable).
@@ -693,6 +846,7 @@ async function pollAndProcessEmails({ max, query }) {
         } catch (err) {
           result.status     = 'error';
           result.skipReason = err.message;
+          if (order.released) saveHeld([...loadHeld(), order.released]);   // not lost: tried again at the next check
         }
       }
 
@@ -700,6 +854,7 @@ async function pollAndProcessEmails({ max, query }) {
       if (result.status !== 'error') {
         if (savedPlates.length)        result.status = 'saved';
         else if (skippedPlates.length) { result.status = 'skipped'; result.skipReason = 'Plates already in Excel'; }
+        else if (heldPlates.length)    { result.status = 'scheduled'; result.skipReason = `Waits for its day: ${heldPlates.join(', ')}`; }
       }
     }
 
@@ -723,7 +878,7 @@ async function pollAndProcessEmails({ max, query }) {
 
     console.log(`Gmail processed: ${results.length} new emails — ${saved} saved, ${skipped} duplicate, ${noplates} no plates, ${notOrder} not truck orders${missed ? ` (${missed} with plate-like numbers — check)` : ''}, ${ignored} from Not-Check senders; ${cargoFilled} cargo row(s) back-filled; ${prkMarked} plate(s) marked done from PRK confirmations`);
 
-    return { emails: results, summary: { total: results.length, saved, skipped, noplates, notOrder, missed, cargoFilled, prkMarked, plateChanges } };
+    return { emails: results, summary: { total: results.length, saved, skipped, noplates, notOrder, missed, cargoFilled, prkMarked, plateChanges, held: heldNow } };
 }
 
 // A poll (manual click or auto-timer) already in flight — the other must wait rather than
@@ -767,7 +922,21 @@ router.get('/emails', async (req, res) => {
 });
 
 // GET /gmail/last — the last check
-router.get('/last', (req, res) => res.json(lastCheck || {}));
+router.get('/last', (req, res) => res.json({ ...(lastCheck || {}),
+  waiting: loadHeld().map(h => ({ plate: h.plate, date: h.date })).sort((a, b) => a.date.localeCompare(b.date)),
+  unread: unreadNow() }));
+
+// POST /gmail/held/today { plate } — the operator takes a waiting truck onto today's list
+// (to prepare its PRK the day before, or when the day was read wrong). The next mail check adds it.
+router.post('/held/today', (req, res) => {
+  const held = loadHeld();
+  const h = held.find(x => x.plate === String(req.body?.plate || ''));
+  if (!h) return res.status(404).json({ error: 'No such truck is waiting.' });
+  console.log(`Load day: ${h.plate} (was for ${h.date}) taken onto today's list by the operator`);
+  h.date = todayString();
+  saveHeld(held);
+  res.json({ ok: true });
+});
 
 module.exports = router;
 module.exports.checkMail = checkMail;
@@ -775,3 +944,6 @@ module.exports.cancelForWaybill = cancelForWaybill;
 module.exports.isCancelledWaybill = isCancelledWaybill;
 module.exports.isWithdrawal = isWithdrawal;
 module.exports.cancelWithdrawn = cancelWithdrawn;
+module.exports.loadDay = loadDay;
+module.exports.newPart = newPart;
+module.exports.holdTruck = holdTruck;

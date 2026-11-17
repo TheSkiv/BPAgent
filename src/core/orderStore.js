@@ -442,17 +442,29 @@ function daysAgo(days) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+// A local calendar date `days` working days (Mon–Fri) before today. The daily cleanup counts in
+// these (owner, 2026-11-16): by calendar days a Friday order was "2+ days old" on Monday morning,
+// and its unused draft was deleted before the truck's Monday.
+function workdaysAgo(days) {
+  const d = new Date();
+  for (let left = days; left > 0;) {
+    d.setDate(d.getDate() - 1);
+    if (d.getDay() !== 0 && d.getDay() !== 6) left--;
+  }
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 // Every PRK PortSystem itself saved, from order files between `maxAgeDays` and `minAgeDays` days
-// old (0 = today): number → { date, orderId, plate, state }. Only numbers whose order history says
+// old (0 = today; minAgeDays in working days): number → { date, orderId, plate, state }. Only numbers whose order history says
 // PortSystem saved the draft ("PRK draft saved …<number>") — a PRK merely found on the lot (filed
 // by a person, e.g. NGU792's 261110-003439-PRK) is recorded on the order too, but is never ours.
 // The daily cleanup asks for minAgeDays 2: a PRK is for today or tomorrow, so one whose order is
-// two days old and still a draft was not used (operator, 2026-11-10).
+// two working days old and still a draft was not used (operator, 2026-11-10).
 function prkNumbersFiled({ minAgeDays = 0, maxAgeDays = 30 } = {}) {
   const out = new Map();
   let files = [];
   try { files = fs.readdirSync(DATA_DIR).filter(f => /^orders_state_\d{4}-\d{2}-\d{2}\.json$/.test(f)); } catch { return out; }
-  const newest = daysAgo(minAgeDays), oldest = daysAgo(maxAgeDays);
+  const newest = workdaysAgo(minAgeDays), oldest = daysAgo(maxAgeDays);
   for (const f of files) {
     const date = f.slice('orders_state_'.length, -'.json'.length);
     if (date > newest || date < oldest) continue;

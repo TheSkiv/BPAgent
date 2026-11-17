@@ -28,8 +28,10 @@ const BULK_DISPATCH_RECIPIENTS = {
 // Which terminal a truck loads at (operator, 2026-11-10): KKT for ULSAN's ammonium sulphate and
 // for NPK 14-14-21 on any vessel; everything else Ro-Ro. KIPIS's storage place is not reliable
 // for this (it lists the ULSAN AS lot as Ro-Ro). The rare exception is fixed by hand in the draft.
+// NORDLAND's NPK 10-24-24 is KKT too (owner, 2026-11-16; the office's CMRs for it say Perkėlos g. 8).
 const KKT_RULES = [
   { vessel: 'ULSAN', cargo: 'Amonio sulfatas' },
+  { vessel: 'NORDLAND', cargo: '10-24-24' },
   { cargo: '14-14-21' },
 ];
 

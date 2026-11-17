@@ -48,7 +48,7 @@
         </div>
         <div class="auto-row">
           <div class="head">Deleting unused drafts <button class="btn small danger" id="sweepBtn" title="Deletes every unsubmitted PortSystem draft now, today's included. Other people's drafts are never touched.">Delete all now</button></div>
-          <div class="line" id="sweepLine">By itself once a day: drafts 2+ days old. The button: all of ours, today's too.</div>
+          <div class="line" id="sweepLine">By itself once a day: drafts 2+ working days old. The button: all of ours, today's too.</div>
           <div class="line finished-row" id="finishedRow" style="display:none">
             <span id="finishedLine"></span>
             <button class="btn small danger" id="finishedBtn" title="Deletes PortSystem's unsubmitted drafts for trucks already finished on another PRK and emailed to the terminal. Colleagues' PRKs are never touched.">Delete these</button>
@@ -124,7 +124,7 @@
         <div><label for="cmrInstructions">13 Sender's instructions</label><textarea id="cmrInstructions" rows="2"></textarea></div>
         <div><label for="cmrReservations">18 Carrier's reservations</label><textarea id="cmrReservations" rows="2"></textarea></div>
         <div><label for="cmrCarrier">16 Carrier (empty = stamped by the carrier)</label><textarea id="cmrCarrier" rows="4"></textarea></div>
-        <div><label for="cmrDriver">23 Driver</label><input id="cmrDriver" /><label for="cmrEstablished" style="margin-top:8px">21 Established in</label><input id="cmrEstablished" /></div>
+        <div><label for="cmrDriver">23 Driver</label><input id="cmrDriver" /><label for="cmrEstablished" style="margin-top:8px">21 Established in</label><input id="cmrEstablished" /><label for="cmrSpecial" style="margin-top:8px">20 Special agreements</label><input id="cmrSpecial" /></div>
       </div>
       <label style="display:flex;gap:8px;align-items:center;font-size:13px;color:var(--ink);font-weight:500"><input type="checkbox" id="cmrRemember" checked style="width:auto" /> <span id="cmrRememberText">Remember sender, consignee, place of delivery and carrier for next time</span></label>
       <div id="cmrStatus" style="font-size:13px"></div>
@@ -255,7 +255,7 @@
         if (a === 'print') {
           const done = o.printedParts || [];
           const pb = (part, label, title) => `<button class="btn ${done.includes(part) ? '' : 'go'} small" data-act="print" data-part="${part}" data-id="${esc(o.id)}" title="${esc(title)}">${done.includes(part) ? '✓ ' : ''}${label}</button>`;
-          b.push(pb('transport', t('Važtaraštis / CMR'), t('Ro-Ro 5 copies, KKT 1.')));
+          b.push(pb('transport', t('Važtaraštis / CMR'), t('1 copy in the file; set more in the print dialog.')));
           b.push(pb('prk', 'PRK', t('1 copy, for our archive.')));
         }
         if (a === 'file')  b.push(`<button class="btn small" data-act="file" data-plate="${esc(o.plate)}">${t('File now')}</button>`);
@@ -605,8 +605,24 @@
           if (m.prkMarked) got.push(t("{n} closed by the terminal's copy", { n: m.prkMarked }));
           $('mailLine').innerHTML = `${esc(t('Last check {time}: {what}.', { time: hhmm(r.at), what: got.join(', ') }))} ${how}`;
         }
+        // S64: trucks waiting for the day their email gives, and order emails that were not read.
+        const extra = [];
+        if ((r.waiting || []).length) extra.push(esc(t('Waiting for their day:')) + ' ' + r.waiting.map(w =>
+          `${esc(w.plate)} (${esc(w.date.slice(8) + '.' + w.date.slice(5, 7))}) <button class="btn small" data-held="${esc(w.plate)}">${esc(t('To today'))}</button>`).join(', '));
+        for (const u of r.unread || []) extra.push(`<span class="warn">${esc(t('Not read as an order — check the email "{subject}" ({plates})', { subject: u.subject, plates: u.plates.join(', ') }))}</span>`);
+        if (extra.length) $('mailLine').innerHTML += '<br>' + extra.join('<br>');
       } catch { /* keep */ }
     }
+    $('mailLine').addEventListener('click', async e => {
+      const plate = e.target.getAttribute && e.target.getAttribute('data-held');
+      if (!plate) return;
+      e.target.disabled = true;
+      try {
+        const r = await postJson('/gmail/held/today', { plate });
+        toast(r.ok ? 'ok' : 'err', r.ok ? t("{plate} goes on today's list at the next mail check.", { plate }) : t(r.error || 'Error'));
+      } catch (err) { toast('err', t('Network error: {msg}', { msg: err.message })); }
+      loadMail();
+    });
     async function loadAutoFile() {
       try {
         const r = await getJson('/queue/auto');
@@ -655,8 +671,8 @@
       try {
         const r = await getJson('/prk/cleanup');
         if (!r.at) return;
-        // Say why the others stayed: ours but under 2 days old, or made by other people.
-        const kept = [r.tooYoung && t('{n} of ours under 2 days old (the daily run waits; the button takes them)', { n: r.tooYoung }), r.othersKept && t('{n} by other people (never touched)', { n: r.othersKept })].filter(Boolean).join(', ');
+        // Say why the others stayed: ours but under 2 working days old, or made by other people.
+        const kept = [r.tooYoung && t('{n} of ours under 2 working days old (the daily run waits; the button takes them)', { n: r.tooYoung }), r.othersKept && t('{n} by other people (never touched)', { n: r.othersKept })].filter(Boolean).join(', ');
         $('sweepLine').innerHTML = r.status === 'ok' || r.status === 'stopped'
           ? `${esc(t('Last run {time}: {n} deleted', { time: new Date(r.at).toLocaleString('lt-LT', { dateStyle: 'short', timeStyle: 'short' }), n: r.deleted.length }))}${kept ? ` · ${esc(t('kept {kept}', { kept }))}` : ''}${r.failed?.length ? ` — <span class="err">${esc(t('stopped at {plate}', { plate: r.failed[0].plate }))}</span>` : ''}`
           : `<span class="err">${esc(t('Not done — {msg}', { msg: t(r.message) }))}</span>`;
@@ -917,7 +933,7 @@
       try {
         const { cmrs } = await getJson('/order/cmrs?id=' + encodeURIComponent(o.id));
         if (currentOrder !== o) return;
-        const pack = `<a class="btn small" target="_blank" rel="noopener" href="/order/print-pack?id=${encodeURIComponent(o.id)}" title="${esc(t('CMR: Ro-Ro 5 copies, KKT 1. PRK: 1 copy.'))}">${t('Print pack')}</a>`
+        const pack = `<a class="btn small" target="_blank" rel="noopener" href="/order/print-pack?id=${encodeURIComponent(o.id)}" title="${esc(t('CMR: 1 copy. PRK: 1 copy.'))}">${t('Print pack')}</a>`
           + `<a class="btn small" target="_blank" rel="noopener" href="/order/print-pack?id=${encodeURIComponent(o.id)}&part=prk" title="${esc(t('The PRK alone.'))}">PRK</a>`;
         box.innerHTML = `<label>CMR</label><div class="release-row">`
           + (cmrs.length ? cmrs.map(c => `<a class="btn small" target="_blank" rel="noopener" href="/cmr/pdf?number=${encodeURIComponent(c.number)}">${esc(c.number)}</a><span class="muted">${esc(new Date(c.at).toLocaleString('lt-LT', { dateStyle: 'short', timeStyle: 'short' }))}</span>`).join('')
@@ -958,7 +974,7 @@
         setLines('cmrGoods', c.goods.map(g => g.text));
         $('cmrStatNo').value = c.statNo; $('cmrGross').value = c.grossKg; $('cmrPlates').value = c.plates;
         setLines('cmrInstructions', c.instructions); setLines('cmrReservations', c.reservations);
-        $('cmrDriver').value = c.driver; $('cmrEstablished').value = c.establishedIn;
+        $('cmrDriver').value = c.driver; $('cmrEstablished').value = c.establishedIn; $('cmrSpecial').value = c.special || '';
         $('cmrRememberText').textContent = d.own || !d.releaseId
           ? t('Remember sender, consignee, place of delivery and carrier for {company}', { company: d.company })
           : t('Remember sender, consignee, place of delivery and carrier for this release');
@@ -981,7 +997,7 @@
         goods: linesOf('cmrGoods').filter(Boolean).map(text => ({ text })),
         statNo: $('cmrStatNo').value.trim(), grossKg: $('cmrGross').value.trim(), plates: $('cmrPlates').value.trim(),
         instructions: linesOf('cmrInstructions').filter(Boolean), reservations: linesOf('cmrReservations').filter(Boolean),
-        driver: $('cmrDriver').value.trim(), establishedIn: $('cmrEstablished').value.trim(),
+        driver: $('cmrDriver').value.trim(), establishedIn: $('cmrEstablished').value.trim(), special: $('cmrSpecial').value.trim(),
       };
       const tab = window.open('', '_blank');   // opened now, while the click still counts, so no pop-up block
       $('cmrPrint').disabled = true;

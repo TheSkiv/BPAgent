@@ -3,18 +3,38 @@
 // office's own Avilda printouts (Y:\Scaner_Agensy\CMR templates.pdf). Positions are written in
 // the pixels of that scan (924 × 1306) and converted to PDF points, so the two can be compared
 // box by box. Arial (Windows) is embedded for the Lithuanian letters.
+//
+// One set of rules for the whole sheet (owner, 2026-11-16: "more consistent and generally more
+// professional"):
+//   - every typed value is SIZE pt, starts PAD px inside its box and sits RISE px above its rule;
+//   - a box whose text is too long is set smaller AS A WHOLE (all its lines one size, never under
+//     MIN_SIZE); only a line still too long after that is squeezed on its own — nothing ever runs
+//     out of its box;
+//   - the printed labels are one small size on one leading, and are fitted to their column;
+//   - three line weights: W_FRAME (boxes), W_BOX (columns inside a box), W_RULE (writing lines).
 const fs = require('fs');
 const { PDFDocument, rgb } = require('pdf-lib');
 const fontkit = require('@pdf-lib/fontkit');
 
 const PAGE_W = 595.28, PAGE_H = 841.89;
 const S = PAGE_W / 924;
+// The whole form sits TOP px lower than the scan's coordinates, as Avilda prints it: the corner
+// number then clears the strip at the paper's edge that office printers leave blank (it was
+// 10 pt from the edge and did not come out on paper — owner, 2026-11-16).
+const TOP = 13;
 const X = px => px * S;
-const Y = py => PAGE_H - py * S;
+const Y = py => PAGE_H - (py + TOP) * S;
 
 const L = 62, R = 868, MID = 468;            // outer edges and the column divider
 const INK = rgb(0, 0, 0), GREY = rgb(0.45, 0.45, 0.45), MARK = rgb(0.78, 0.78, 0.78);
 const FONT_DIR = process.env.CMR_FONT_DIR || 'C:\\Windows\\Fonts';
+
+const SIZE = 9.5, MIN_SIZE = 7;              // typed values (pt)
+const LBL = 5.3, LBL_LEAD = 8.5;             // printed labels: size (pt), line to line (px)
+const PAD = 18, RISE = 5, GAP = 8;           // value inset, baseline above its rule, right margin (px)
+const W_FRAME = 0.9, W_BOX = 0.6, W_RULE = 0.35;
+
+const clean = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 
 async function fonts(pdf) {
   pdf.registerFontkit(fontkit);
@@ -25,25 +45,58 @@ async function fonts(pdf) {
 }
 
 function painter(page, f) {
-  const line = (x1, y1, x2, y2, w = 0.6, color = INK) => page.drawLine({ start: { x: X(x1), y: Y(y1) }, end: { x: X(x2), y: Y(y2) }, thickness: w, color });
-  const hair = (x1, x2, y) => line(x1, y, x2, y, 0.35, GREY);
-  const text = (s, x, y, { size = 9.5, bold = false, color = INK, align = 'left', maxPx } = {}) => {
-    s = String(s ?? '');
+  const line = (x1, y1, x2, y2, w = W_BOX, color = INK) => page.drawLine({ start: { x: X(x1), y: Y(y1) }, end: { x: X(x2), y: Y(y2) }, thickness: w, color });
+  const rule = (x1, x2, y) => line(x1, y, x2, y, W_RULE, GREY);
+  const widthOf = (s, size, bold) => (bold ? f.bold : f.reg).widthOfTextAtSize(s, size);
+  // One line of text. maxPx: the room it has — a line longer than that is set smaller to fit.
+  const text = (s, x, y, { size = SIZE, bold = false, color = INK, align = 'left', maxPx } = {}) => {
+    s = clean(s);
     if (!s) return;
-    const font = bold ? f.bold : f.reg;
-    let width = font.widthOfTextAtSize(s, size);
-    if (maxPx && width > X(maxPx)) { size = size * X(maxPx) / width; width = font.widthOfTextAtSize(s, size); }
+    let width = widthOf(s, size, bold);
+    if (maxPx && width > X(maxPx)) { size = size * X(maxPx) / width; width = widthOf(s, size, bold); }
     const x0 = align === 'right' ? X(x) - width : align === 'center' ? X(x) - width / 2 : X(x);
-    page.drawText(s, { x: x0, y: Y(y), size, font, color });
+    page.drawText(s, { x: x0, y: Y(y), size, font: bold ? f.bold : f.reg, color });
   };
-  // A box label: the big number, then the Lithuanian and English lines in small type.
-  const label = (n, lt, en, x, y) => {
+  // The one size at which all of a box's lines fit their room: [text, maxPx] pairs.
+  const fit = (pairs, { size = SIZE, min = MIN_SIZE, bold = false } = {}) => {
+    let out = size;
+    for (const [s, maxPx] of pairs) {
+      const w = widthOf(clean(s), size, bold);
+      if (w > X(maxPx)) out = Math.min(out, size * X(maxPx) / w);
+    }
+    return Math.max(min, out);
+  };
+  // A box's typed lines, one under the other, all one size.
+  const block = (lines, x, ys, maxPx, opts = {}) => {
+    const rows = (lines || []).slice(0, ys.length);
+    const size = fit(rows.map(s => [s, maxPx]), opts);
+    rows.forEach((s, i) => text(s, x, ys[i], { ...opts, size, maxPx }));
+  };
+  // Two lines of small print (Lithuanian over English), fitted to maxPx as one.
+  const pair = (lt, en, x, y, { maxPx, align, size = LBL } = {}) => {
+    const sz = maxPx ? fit([[lt, maxPx], [en, maxPx]], { size, min: 3.5 }) : size;
+    text(lt, x, y, { size: sz, align });
+    text(en, x, y + LBL_LEAD, { size: sz, align });
+  };
+  // A box label: the big number, then the Lithuanian and English lines in small print.
+  // maxPx: the room from x to the next thing on that line.
+  const label = (n, lt, en, x, y, maxPx) => {
     let dx = 0;
-    if (n) { text(n, x, y + 19, { size: 12, bold: true }); dx = f.bold.widthOfTextAtSize(String(n), 12) / S + 4; }
-    text(lt, x + dx, y + 10, { size: 5.6 });
-    if (en) text(en, x + dx, y + 17, { size: 5.6 });
+    if (n) { text(n, x, y + 19, { size: 12, bold: true }); dx = widthOf(String(n), 12, true) / S + 4; }
+    pair(lt, en, x + dx, y + 10, { maxPx: maxPx ? maxPx - dx : undefined });
   };
-  return { line, hair, text, label };
+  // Break a line at spaces so that each piece fits maxPx at the given size.
+  const wrap = (s, maxPx, size = SIZE) => {
+    const out = [];
+    let cur = '';
+    for (const word of clean(s).split(' ')) {
+      const next = cur ? `${cur} ${word}` : word;
+      if (cur && widthOf(next, size, false) > X(maxPx)) { out.push(cur); cur = word; } else cur = next;
+    }
+    if (cur) out.push(cur);
+    return out;
+  };
+  return { line, rule, text, fit, block, pair, label, wrap };
 }
 
 // Gross weight as Avilda prints it: two decimals, decimal comma — "15626" → "15626,00".
@@ -61,24 +114,28 @@ async function buildCmr(data) {
   pdf.setCreator('PortSystem (UAB "BPA")');
   const page = pdf.addPage([PAGE_W, PAGE_H]);
   const f = await fonts(pdf);
-  const { line, hair, text, label } = painter(page, f);
-  const rows = (lines, x, ys, opts) => (lines || []).forEach((s, i) => ys[i] !== undefined && text(s, x, ys[i], opts));
+  const { line, rule, text, fit, block, pair, label, wrap } = painter(page, f);
+  const frame = (x1, y1, x2, y2) => line(x1, y1, x2, y2, W_FRAME);
+  const HALF = MID - L - PAD - GAP;            // room for a value in a half-width box
+  const TAGGED = L + 74;                       // values after a "Vieta/Place" tag
 
   // ── Corner number and outer frame ────────────────────────────────────────
-  text(data.number, R, 16, { size: 10.5, align: 'right' });
-  line(L, 40, R, 40, 0.9); line(L, 40, L, 1215, 0.9); line(R, 40, R, 1215, 0.9); line(L, 1215, R, 1215, 0.9);
-  line(MID, 40, MID, 466, 0.9);
+  text(data.number, R, 33, { size: 10.5, align: 'right' });
+  frame(L, 40, R, 40); frame(L, 40, L, 1215); frame(R, 40, R, 1215); frame(L, 1215, R, 1215);
+  frame(MID, 40, MID, 466);
 
   // ── Box 1: sender ────────────────────────────────────────────────────────
   label('1', 'Siuntėjas (pavadinimas, adresas, šalis)', 'Sender (name, address, country)', L + 6, 40);
-  for (const y of [79, 99, 119, 139]) hair(L + 4, MID - 4, y);
-  rows(data.sender, L + 18, [74, 94, 114, 134]);
-  line(L, 145, R, 145, 0.9);
+  const four = y0 => [0, 20, 40, 60].map(d => y0 + d);
+  for (const y of four(79)) rule(L + 4, MID - 4, y);
+  block(data.sender, L + PAD, four(79 - RISE), HALF);
+  frame(L, 145, R, 145);
 
   // ── Title and the convention text ────────────────────────────────────────
-  text('TARPTAUTINIS KROVINIŲ TRANSPORTAVIMO', MID + 14, 57, { size: 10, bold: true, maxPx: 790 - MID - 14 });
-  text('VAŽTARAŠTIS', MID + 14, 71, { size: 10, bold: true });
-  text('INTERNATIONAL CONSIGNMENT NOTE', MID + 14, 86, { size: 10, bold: true, maxPx: 790 - MID - 14 });
+  const title = ['TARPTAUTINIS KROVINIŲ TRANSPORTAVIMO', 'VAŽTARAŠTIS', 'INTERNATIONAL CONSIGNMENT NOTE'];
+  const titleRoom = 790 - MID - 14;
+  const titleSize = fit(title.map(s => [s, titleRoom]), { size: 10, min: 6, bold: true });
+  title.forEach((s, i) => text(s, MID + 14, 57 + i * 14.5, { size: titleSize, bold: true }));
   page.drawEllipse({ x: X(830), y: Y(70), xScale: X(28), yScale: X(14), borderColor: INK, borderWidth: 1.4 });
   text('CMR', 830, 75, { size: 9.5, bold: true, align: 'center' });
   const conv = ['Šis pervežimas vykdomas, neatsižvel-', 'giant į kitus susitarimus, pagal Tarptau-', 'tinių krovinių pervežimo sutarčių kon-', 'vencija (CMR)'];
@@ -88,145 +145,161 @@ async function buildCmr(data) {
 
   // ── Box 2: consignee · Box 16: carrier ───────────────────────────────────
   label('2', 'Gavėjas (pavadinimas, adresas, šalis)', 'Consignee (name, address, country)', L + 6, 145);
-  for (const y of [185, 205, 225, 245]) hair(L + 4, MID - 4, y);
-  rows(data.consignee, L + 18, [181, 201, 221, 241]);
+  for (const y of four(185)) rule(L + 4, MID - 4, y);
+  block(data.consignee, L + PAD, four(185 - RISE), HALF);
   label('16', 'Vežėjas (pavadinimas, adresas, šalis)', 'Carrier (name, address, country)', MID + 10, 145);
-  for (const y of [185, 205, 225, 245]) hair(MID + 4, R - 4, y);
-  rows(data.carrier, (MID + R) / 2, [181, 201, 221, 241], { align: 'center' });
-  line(L, 255, R, 255, 0.9);
+  for (const y of four(185)) rule(MID + 4, R - 4, y);
+  block(data.carrier, MID + PAD, four(185 - RISE), R - MID - PAD - GAP);
+  frame(L, 255, R, 255);
 
   // ── Box 3: place of delivery · Box 17: successive carriers ──────────────
   label('3', 'Krovinio iškrovimo vieta', 'Place of delivery of the goods', L + 6, 255);
-  text('Vieta/Place', L + 4, 292, { size: 6.2 }); text(data.delivery?.place, L + 74, 292, { maxPx: MID - L - 80 });
-  text('Šalis/Country', L + 4, 311, { size: 6.2 }); text(data.delivery?.address, L + 74, 311, { maxPx: MID - L - 80 });
-  text(data.delivery?.extra, L + 18, 330, { maxPx: MID - L - 24 });
-  for (const y of [297, 316, 336]) hair(L + 4, MID - 4, y);
+  const rows3 = [297, 316, 336];
+  text('Vieta/Place', L + 4, rows3[0] - RISE, { size: 6.2 });
+  text('Šalis/Country', L + 4, rows3[1] - RISE, { size: 6.2 });
+  for (const y of rows3) rule(L + 4, MID - 4, y);
+  block([data.delivery?.place, data.delivery?.address, data.delivery?.extra], TAGGED, rows3.map(y => y - RISE), MID - TAGGED - GAP);
   label('17', 'Sekantis vežėjas (pavadinimas, adresas, šalis)', 'Successive carriers (name, address, country)', MID + 10, 255);
-  for (const y of [297, 316, 336]) hair(MID + 4, R - 4, y);
-  rows(data.successive, MID + 18, [292, 311, 330]);
-  line(L, 345, MID, 345, 0.9);
+  for (const y of [...rows3, 355]) rule(MID + 4, R - 4, y);
+  block(data.successive, MID + PAD, rows3.map(y => y - RISE), R - MID - PAD - GAP);
+  frame(L, 345, MID, 345);
 
   // ── Box 4: place and date of taking over ────────────────────────────────
   label('4', 'Krovinio pakrovimo vieta ir data', 'Place and date of taking over the goods', L + 6, 345);
-  text('Vieta/Place', L + 4, 382, { size: 6.2 }); text(data.loading?.place, L + 74, 382, { maxPx: MID - L - 80 });
-  text('Šalis/Country', L + 4, 401, { size: 6.2 }); text(data.loading?.address, L + 74, 401, { maxPx: MID - L - 80 });
-  text('Data/Date', L + 4, 420, { size: 6.2 }); text(data.loading?.date, L + 74, 420);
-  for (const y of [387, 406, 425]) hair(L + 4, MID - 4, y);
-  line(L, 430, MID, 430, 0.9);
+  const rows4 = [387, 406, 425];
+  text('Vieta/Place', L + 4, rows4[0] - RISE, { size: 6.2 });
+  text('Šalis/Country', L + 4, rows4[1] - RISE, { size: 6.2 });
+  text('Data/Date', L + 4, rows4[2] - RISE, { size: 6.2 });
+  for (const y of rows4) rule(L + 4, MID - 4, y);
+  block([data.loading?.place, data.loading?.address, data.loading?.date], TAGGED, rows4.map(y => y - RISE), MID - TAGGED - GAP);
+  frame(L, 430, MID, 430);
 
   // ── Box 18: carrier's reservations ──────────────────────────────────────
-  for (const y of [355, 365]) hair(MID + 4, R - 4, y);
-  line(MID, 372, R, 372, 0.9);
+  frame(MID, 372, R, 372);
   label('18', 'Vežėjo sąlygos ir pastabos', 'Carrier\'s reservations and observations', MID + 10, 372);
-  for (const y of [414, 432, 450]) hair(MID + 4, R - 4, y);
-  rows(data.reservations, MID + 14, [410, 428, 446]);
+  const rows18 = [414, 432, 450];
+  for (const y of rows18) rule(MID + 4, R - 4, y);
+  block(data.reservations, MID + PAD, rows18.map(y => y - RISE), R - MID - PAD - GAP);
 
   // ── Box 5: documents attached ───────────────────────────────────────────
   label('5', 'Pridedami dokumentai', 'Documents attached', L + 6, 430);
-  text(data.documents, L + 18, 461, { maxPx: R - L - 24 });
-  line(L, 466, R, 466, 0.9);
+  // One line under the label; a list too long for that (two releases' numbers) is set at the
+  // smallest size on up to three short lines beside the label.
+  const docs = clean(data.documents), DOCS = L + 170;
+  if (fit([[docs, HALF]], { min: 0 }) >= MIN_SIZE) text(docs, L + PAD, 462, { maxPx: HALF });
+  else wrap(docs, MID - DOCS - GAP, MIN_SIZE).slice(0, 3).forEach((s, i) => text(s, DOCS, 445 + i * 9, { size: MIN_SIZE, maxPx: MID - DOCS - GAP }));
+  frame(L, 466, R, 466);
 
   // ── Boxes 6–12: the goods ───────────────────────────────────────────────
   const cols = [L, 196, 296, 400, 578, 678, 778, R];
-  line(L, 506, R, 506, 0.9);
-  label('6', 'Ženklai ir numeriai', 'Marks and Nos', L + 6, 470);
-  label('7', 'Vietų skaičius', 'Number of packages', 200, 470);
-  label('8', 'Įpakavimo būdas', 'Method of packing', 300, 470);
-  label('9', 'Krovinio pavadinimas*', 'Nature of the goods*', 405, 470);
-  label('10', 'Statistinis Nr.', 'Statist. number', 582, 470);
-  label('11', 'Svoris bruto, kg', 'Gross weight in kg', 682, 470);
-  label('12', 'Tūris, m³', 'Volume in m³', 782, 470);
-  for (const x of cols.slice(4, 7)) line(x, 470, x, 765, 0.6);
-  // Ruled lines start below the goods text, as on Avilda's form (the first rows are left clear).
-  for (let y = 578; y < 760; y += 18) hair(L + 4, R - 4, y);
+  frame(L, 506, R, 506);
+  [['6', 'Ženklai ir numeriai', 'Marks and Nos', L + 6, 196], ['7', 'Vietų skaičius', 'Number of packages', 200, 296],
+    ['8', 'Įpakavimo būdas', 'Method of packing', 300, 400], ['9', 'Krovinio pavadinimas*', 'Nature of the goods*', 405, 578],
+    ['10', 'Statistinis Nr.', 'Statist. number', 582, 678], ['11', 'Svoris bruto, kg', 'Gross weight in kg', 682, 778],
+    ['12', 'Tūris, m³', 'Volume in m³', 782, R]].forEach(([n, lt, en, x, next]) => label(n, lt, en, x, 470, next - x - 5));
+  for (const x of cols.slice(4, 7)) line(x, 470, x, 765);
+  // The goods are typed on a grid of rows; writing lines are ruled only below the last typed row.
+  // First line "40 big bags NPK TRĄŠOS": the count goes under box 6, the kind of goods — and
+  // every line after it — starts at one edge under box 7. A line too long for the column runs
+  // on to the next row.
+  const ROW0 = 542, PITCH = 18, ROWS = 13, DESC = 200;
+  const rowY = i => ROW0 + i * PITCH - RISE;
+  const goods = (data.goods || []).map(g => clean(g.text ?? g)).filter(Boolean);
+  // A first line that is only a number (a bulk load's release, "282211") is the mark: it goes
+  // under box 6 like the bag count, and the description starts beside it.
+  const pk = goods[0] && (goods[0].match(/^(\d+\s+big\s+bags?)\s*[-–]?\s*(.*)$/i) || (goods.length > 1 && goods[0].match(/^(\d[\d\-]{3,})()$/)));
+  const desc = (pk ? [pk[2], ...goods.slice(1)] : goods).filter(Boolean)
+    .flatMap(s => wrap(s, 578 - DESC - GAP)).slice(0, ROWS);
+  for (let k = Math.max(desc.length, 3); k < ROWS; k++) rule(L + 4, R - 4, ROW0 + k * PITCH);
   // The big grey CMR mark, as on the printed form
   page.drawEllipse({ x: X(468), y: Y(634), xScale: X(132), yScale: X(52), borderColor: MARK, borderWidth: 9 });
   text('CMR', 468, 664, { size: 64, bold: true, color: MARK, align: 'center' });
-  // Goods lines placed like Avilda's (owner, 2026-11-13, HBU731): the first line's package count
-  // under box 6/7 and the kind of goods ("NPK TRĄŠOS") under box 8/9; the product line indented;
-  // "Netto …" further in. Other lines go where the product line goes.
-  (data.goods || []).forEach((g, i) => {
-    const y = 527 + i * 18, s = String(g.text || '');
-    const pk = i === 0 && s.match(/^(\d+\s+big\s+bags?)\s*[-–]?\s*(.*)$/i);
-    if (pk) { text(pk[1], L + 18, y, { maxPx: 265 - L - 26 }); text(pk[2], 265, y, { maxPx: 578 - 265 - 6 }); return; }
-    const x = i === 0 ? L + 18 : /^netto\b/i.test(s) ? 275 : 175;
-    text(s, x, y, { maxPx: 578 - x - 6 });
-  });
-  text(data.statNo, 616, 527, { align: 'center' });
-  text(kgText(data.grossKg), 733, 532, { align: 'center' });
-  text(data.volume, 823, 532, { align: 'center' });
-  line(L, 765, R, 765, 0.9);
+  if (pk) text(pk[1], L + PAD, rowY(0), { maxPx: DESC - L - PAD - GAP });
+  desc.forEach((s, i) => text(s, DESC, rowY(i), { maxPx: 578 - DESC - GAP }));
+  text(data.statNo, 628, rowY(0), { align: 'center', maxPx: 100 - GAP });
+  text(kgText(data.grossKg), 728, rowY(0), { align: 'center', maxPx: 100 - GAP });
+  text(data.volume, 823, rowY(0), { align: 'center', maxPx: R - 778 - GAP });
+  frame(L, 765, R, 765);
 
   // ── ADR line and box 13: sender's instructions ──────────────────────────
-  text('Klasė', L + 4, 771, { size: 5.6 }); text('Class', L + 4, 778, { size: 5.6 });
-  text('Skaičius', 172, 771, { size: 5.6 }); text('Number', 172, 778, { size: 5.6 });
-  text('Raidė', 280, 771, { size: 5.6 }); text('Letter', 280, 778, { size: 5.6 });
-  text('Sutartis', 412, 771, { size: 5.6 }); text('(ADR)', 412, 778, { size: 5.6 });
+  pair('Klasė', 'Class', L + 4, 771, { size: 5 }); pair('Skaičius', 'Number', 172, 771, { size: 5 });
+  pair('Raidė', 'Letter', 280, 771, { size: 5 }); pair('Sutartis', '(ADR)', 412, 771, { size: 5 });
   label('13', 'Siuntėjo nurodymai (muitinės ir kita informacija)', 'Sender\'s instructions (custom\'s and another information)', L + 6, 781);
-  for (const y of [834, 854, 873]) hair(L + 4, MID - 4, y);
-  rows(data.instructions, L + 18, [829, 849, 868]);
-  text('Pareikštoji krovinio vertė', L + 4, 886, { size: 5.6 }); text('Stated value of the goods', L + 4, 893, { size: 5.6 });
-  hair(L + 4, MID - 4, 915);
+  const rows13 = [834, 854, 873];
+  for (const y of rows13) rule(L + 4, MID - 4, y);
+  block(data.instructions, L + PAD, rows13.map(y => y - RISE), HALF);
+  pair('Pareikštoji krovinio vertė', 'Stated value of the goods', L + 4, 886);
+  rule(L + 4, MID - 4, 915);
 
   // ── Box 19: to be paid by ───────────────────────────────────────────────
-  line(MID, 781, R, 781, 0.9); line(MID, 781, MID, 925, 0.9);
-  label('19', 'Apmokėjimui:', 'To be paid by:', MID + 8, 781);
+  frame(MID, 781, R, 781); frame(MID, 781, MID, 925);
+  label('19', 'Apmokėjimui:', 'To be paid by:', MID + 8, 781, 568 - MID - 12);
+  const HEAD19 = 804, PITCH19 = (925 - HEAD19) / 7;
+  rule(MID + 4, R - 4, HEAD19);
   const pay = [['Pervežimo kaina', 'Carriage charges'], ['Nuolaida', 'Deductions'], ['Skirtumas', 'Balance'], ['Priedai', 'Supplem. charges'], ['Papildoma rinkliava', 'Additional charges'], ['Kiti', 'Other'], ['Viso apmokėjimui', 'Total']];
-  pay.forEach(([lt, en], i) => { const y = 806 + i * 17; text(lt, MID + 4, y, { size: 5.4 }); text(en, MID + 4, y + 6.5, { size: 5.4 }); hair(MID + 4, R - 4, y + 9); });
-  for (const x of [568, 665, 765]) line(x, 781, x, 925, 0.5);
-  text('Siuntėjas', 616, 788, { size: 5.6, align: 'center' }); text('Sender', 616, 795, { size: 5.6, align: 'center' });
-  text('Valiuta', 715, 788, { size: 5.6, align: 'center' }); text('Currency', 715, 795, { size: 5.6, align: 'center' });
-  text('Gavėjas', 816, 788, { size: 5.6, align: 'center' }); text('Consignee', 816, 795, { size: 5.6, align: 'center' });
-  line(L, 925, R, 925, 0.9);
+  pay.forEach(([lt, en], i) => {
+    const top = HEAD19 + i * PITCH19;
+    text(lt, MID + 4, top + 6.5, { size: 5 }); text(en, MID + 4, top + 14, { size: 5 });
+    if (i < pay.length - 1) rule(MID + 4, R - 4, top + PITCH19);
+  });
+  for (const x of [568, 665, 765]) line(x, 781, x, 925);
+  pair('Siuntėjas', 'Sender', 616, 790, { align: 'center' });
+  pair('Valiuta', 'Currency', 715, 790, { align: 'center' });
+  pair('Gavėjas', 'Consignee', 816, 790, { align: 'center' });
+  frame(L, 925, R, 925);
 
   // ── Boxes 14, 15, 20 ────────────────────────────────────────────────────
   label('14', 'Grąžinimas', 'Restitution', L + 6, 925);
-  line(L, 945, R, 945, 0.9);
+  frame(L, 945, R, 945);
   label('15', 'Apmokėjimo sąlygos', 'Instructions as to payment for carriage', L + 6, 945);
-  line(MID, 945, MID, 985, 0.9);
+  frame(MID, 945, MID, 985);
   label('20', 'Ypatingos suderintos sąlygos', 'Special agreements', MID + 10, 945);
-  rows(data.special, MID + 18, [978]);
-  hair(L + 4, R - 4, 985); hair(L + 4, R - 4, 1003);
-  line(L, 1008, R, 1008, 0.9);
+  block([data.special], MID + PAD, [985 - RISE], R - MID - PAD - GAP);
+  rule(L + 4, R - 4, 985); rule(L + 4, R - 4, 1003);
+  frame(L, 1008, R, 1008);
 
   // ── Boxes 21–24: signatures ─────────────────────────────────────────────
   label('21', 'Surašyta', 'Established in', L + 6, 1010);
-  text(data.establishedIn, 172, 1024);
-  text('Data', 322, 1019, { size: 5.6 }); text('on', 322, 1026, { size: 5.6 });
-  text(data.date, 345, 1024);
-  hair(165, 315, 1029); hair(340, 470, 1029);
-  line(L, 1034, 618, 1034, 0.6);
-  line(618, 1008, 618, 1125, 0.9);
+  text(data.establishedIn, 172, 1029 - RISE, { maxPx: 315 - 172 });
+  pair('Data', 'on', 322, 1018);
+  text(data.date, 345, 1029 - RISE, { maxPx: 470 - 345 });
+  rule(165, 315, 1029); rule(340, 470, 1029);
+  line(L, 1034, 618, 1034);
+  frame(618, 1008, 618, 1125);
   label('24', 'Krovinys gautas', 'Goods received', 626, 1010);
-  text('Data', 780, 1019, { size: 5.6 }); text('Date', 780, 1026, { size: 5.6 });
+  pair('Data', 'Date', 780, 1018);
   text('on ______________ 20___', 700, 1048, { size: 6.2 });
   label('22', '', '', L + 6, 1034);
-  const arr = (x, y, lt, en) => { text(lt, x, y, { size: 5.6 }); text(en, x, y + 7, { size: 5.6 }); text('Išvykimas', x, y + 14, { size: 5.6 }); text('Departure', x, y + 21, { size: 5.6 }); text('_____ val. _____ min.', x + 125, y + 7, { size: 5.6 }); text('_____ val. _____ min.', x + 125, y + 21, { size: 5.6 }); };
-  arr(L + 4, 1064, 'Atvykimas pakrovimui', 'Arrival for loading');
-  arr(626, 1058, 'Atvykimas iškrovimui', 'Arrival for unloading');
-  line(320, 1034, 320, 1125, 0.6);
+  const arr = (x, y, lt, en) => {
+    pair(lt, en, x, y); pair('Išvykimas', 'Departure', x, y + 2 * LBL_LEAD + 2);
+    text('_____ val. _____ min.', x + 125, y + LBL_LEAD, { size: LBL });
+    text('_____ val. _____ min.', x + 125, y + 3 * LBL_LEAD + 2, { size: LBL });
+  };
+  arr(L + 4, 1062, 'Atvykimas pakrovimui', 'Arrival for loading');
+  arr(626, 1060, 'Atvykimas iškrovimui', 'Arrival for unloading');
+  line(320, 1034, 320, 1125);
   label('23', 'Kelionės lapas', '', 326, 1034);
-  hair(410, 520, 1047); text('20___', 528, 1046, { size: 6.2 });
-  text('Vairuotojų', 345, 1066, { size: 6.2 }); text('pavardės', 345, 1084, { size: 6.2 });
-  text(data.driver, 405, 1066, { maxPx: 205 });
-  hair(398, 612, 1070);
-  text('Siuntėjo parašas ir spaudas', L + 4, 1110, { size: 5.6 }); text('Signature and stamp of the sender', L + 4, 1117, { size: 5.6 });
-  text('Vežėjo parašas ir spaudas', 326, 1110, { size: 5.6 }); text('Signature and stamp of the carrier', 326, 1117, { size: 5.6 });
-  text('Gavėjo parašas ir spaudas', 626, 1110, { size: 5.6 }); text('Signature and stamp of the consignee', 626, 1117, { size: 5.6 });
-  line(L, 1125, R, 1125, 0.9);
+  rule(410, 520, 1047); text('20___', 528, 1046, { size: 6.2 });
+  text('Vairuotojų', 345, 1070 - RISE, { size: 6.2 }); text('pavardės', 345, 1084, { size: 6.2 });
+  text(data.driver, 405, 1070 - RISE, { maxPx: 612 - 405 });
+  rule(398, 612, 1070);
+  pair('Siuntėjo parašas ir spaudas', 'Signature and stamp of the sender', L + 4, 1109);
+  pair('Vežėjo parašas ir spaudas', 'Signature and stamp of the carrier', 326, 1109);
+  pair('Gavėjo parašas ir spaudas', 'Signature and stamp of the consignee', 626, 1109);
+  frame(L, 1125, R, 1125);
 
   // ── Boxes 25–27: vehicle ────────────────────────────────────────────────
-  label('25', 'Registracinis nr./Vehicle reg. no.', 'Vilkikas/Tow Puspriek./Semitrailer', L + 6, 1125);
-  line(265, 1125, 265, 1215, 0.6);
-  label('26', 'Markė/Type', 'Vilkikas/Tow Puspriek./Semitrailer', 271, 1125);
-  line(465, 1125, 465, 1215, 0.6);
-  label('27', 'Tarifas', 'už 1 km', 471, 1125);
+  label('25', 'Registracinis nr./Vehicle reg. no.', 'Vilkikas/Tow Puspriek./Semitrailer', L + 6, 1125, 265 - L - 10);
+  line(265, 1125, 265, 1215);
+  label('26', 'Markė/Type', 'Vilkikas/Tow Puspriek./Semitrailer', 271, 1125, 465 - 271 - 4);
+  line(465, 1125, 465, 1215);
+  label('27', 'Tarifas', 'už 1 km', 471, 1125, 530 - 471 - 4);
   const tariff = [[530, 'Tarifinis', 'atstumas'], [592, '% už naudojimąsi', 'vilkiku/puspriek.'], [662, 'Zonos', 'koef.'], [728, 'Kiti', 'mokėjimai'], [800, 'VISO', '']];
-  tariff.forEach(([x, a, b]) => { line(x, 1125, x, 1215, 0.5); text(a, x + 4, 1135, { size: 5.4 }); text(b, x + 4, 1142, { size: 5.4 }); });
-  line(L, 1150, R, 1150, 0.6);
-  text(data.plates, L + 18, 1173);
-  text(data.vehicleType, 280, 1173);
-  line(L, 1185, R, 1185, 0.6);
+  tariff.forEach(([x, a, b], i) => { line(x, 1125, x, 1215); pair(a, b, x + 4, 1134.5, { maxPx: (tariff[i + 1]?.[0] || R) - x - 8 }); });
+  line(L, 1150, R, 1150);
+  text(data.plates, L + PAD, 1173, { maxPx: 265 - L - PAD - GAP });
+  text(data.vehicleType, 265 + PAD, 1173, { maxPx: 465 - 265 - PAD - GAP });
+  line(L, 1185, R, 1185);
 
   text('Parengta PortSystem, UAB "BPA"', L, 1232, { size: 6.4, color: GREY });
   return Buffer.from(await pdf.save());

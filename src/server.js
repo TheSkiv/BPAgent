@@ -670,7 +670,7 @@ async function transportDocsFor(order, cmrPdf) {
   return { buffers, label: `važtaraštis${buffers.length > 1 ? ` (${buffers.length})` : ''}${unstamped ? ' — release not added, pick it in the truck window' : ''}` };
 }
 
-// CMR or važtaraštis × (Ro-Ro 5 / KKT 1), then PRK × 1, as one PDF. X-Pack-Note says
+// CMR or važtaraštis × 1, then PRK × 1, as one PDF. X-Pack-Note says
 // what is in it.
 // part (S42): 'transport' — only the CMR / važtaraščiai; 'prk' — only the PRK; none — both.
 async function sendPack(res, order, cmrPdf, terminal, part = null) {
@@ -774,7 +774,7 @@ app.post('/dispatch/send', async (req, res) => {
   const pdf = order.bulk ? null : dispatchPdfs.get(order.id);
   if (!order.bulk && (!pdf || pdf.number !== order.docs.PRK.number)) return res.json({ status: 'error', message: 'Open the email preview again — the PRK PDF is not loaded.' });
 
-  // KKT gets the truck's CMR too (owner, 2026-11-11); Ro-Ro never — its 5 copies go on paper.
+  // KKT gets the truck's CMR too (owner, 2026-11-11); Ro-Ro never — its copies go on paper.
   const lastCmr = terminal === 'kkt' ? cmr.forOrder(order.id)[0] : null;
   const cmrFile = lastCmr ? { filename: `CMR ${lastCmr.number.replace(/[^\w-]/g, '_')}.pdf`, buffer: await cmr.reprint(lastCmr.number) } : null;
 
@@ -1594,7 +1594,8 @@ app.get('/cmr/draft', async (req, res) => {
   try {
     // The place of delivery is in the email or on the važtaraštis attached to it — for every
     // truck (S55; it was own cargo only). Read here when intake did not store one on the order.
-    const email = order.unloading ? {} : (await orderEmail(order)) || {};
+    // The email text is read for every truck: box 20 takes its "Reiso Nr. / Shipment No." line.
+    const email = (await orderEmail(order)) || {};
     let extraText = email.body || '';
     if (!order.unloading && !cmr.deliveryFromText(extraText)) {
       const { PDFParse } = require('pdf-parse');
@@ -1624,6 +1625,7 @@ app.post('/cmr/print', async (req, res) => {
     goods: (Array.isArray(c.goods) ? c.goods : []).slice(0, 10).map((g, i) => ({ text: str(g.text ?? g), indent: i > 0 })),
     statNo: str(c.statNo), grossKg: str(c.grossKg),
     instructions: (Array.isArray(c.instructions) ? c.instructions : []).slice(0, 3).map(str),
+    special: str(c.special),
     establishedIn: str(c.establishedIn), date: str(c.date), driver: str(c.driver), plates: str(c.plates),
   };
   if (!data.number) return res.status(400).json({ error: 'The CMR needs a number' });
@@ -1632,7 +1634,8 @@ app.post('/cmr/print', async (req, res) => {
     const term = ['kkt', 'roro'].includes(terminal) ? terminal : null;
     const { pdf } = await cmr.issue({ order, key: str(key), releaseId: releaseId ? str(releaseId) : null, terminal: term, cmr: data, remember: remember !== false });
     console.log(`CMR ${data.number} printed for ${order.plate}`);
-    await sendPack(res, order, pdf, term);
+    // The CMR alone, 1 copy (owner, 2026-11-17): the PRK prints from the Print step / Print pack.
+    await sendPack(res, order, pdf, term, 'transport');
   } catch (err) {
     res.status(500).json({ error: `CMR not made: ${err.message}` });
   }

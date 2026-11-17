@@ -27,13 +27,27 @@ function register() {
   } catch { return []; }
 }
 
-// "B" + MMDD + a two-digit series for the day: B111101, B111102, … (the owner: any number will
-// do — "initials of the person, date and a series number").
+// The corner number: prefix + YYMMDD + "-" + a two-digit series for the day — AI261116-01,
+// AI261116-02, … (owner, 2026-11-16; was B + MMDD + series). The next one follows the day's
+// highest, so a number is not reused after a register line is removed.
 function nextNumber(prefix) {
   const d = todayString();
-  const stem = `${prefix}${d.slice(5, 7)}${d.slice(8, 10)}`;
-  const used = register().filter(r => String(r.number || '').startsWith(stem)).length;
-  return `${stem}${String(used + 1).padStart(2, '0')}`;
+  const stem = `${prefix}${d.slice(2, 4)}${d.slice(5, 7)}${d.slice(8, 10)}-`;
+  const last = Math.max(0, ...register().filter(r => String(r.number || '').startsWith(stem)).map(r => parseInt(String(r.number).slice(stem.length), 10) || 0));
+  return `${stem}${String(last + 1).padStart(2, '0')}`;
+}
+
+// "Reiso Nr. / Shipment No.: S-004786" in Baltic Agro's order email — the office's CMRs carry
+// that line in box 20. With several in one email, the one written above this truck's plates.
+// Only the number itself is taken from the email.
+function shipmentFromText(text, plate) {
+  const s = String(text || '');
+  const all = [...s.matchAll(/(?:Reiso\s+Nr|Shipment\s+No)\.?\s*:\s*([A-Z]{1,3}-?\d{3,10})\b/gi)];
+  if (!all.length) return '';
+  const tractor = String(plate || '').split('/')[0].trim().toUpperCase();
+  const at = tractor ? s.toUpperCase().indexOf(tractor) : -1;
+  const above = all.filter(m => m.index < at);
+  return `Reiso Nr. / Shipment No.: ${(above.pop() || all[0])[1].toUpperCase()}`;
 }
 
 // The customs code for a cargo: the saved name it matches (exact, else the release rule —
@@ -89,8 +103,13 @@ async function draftFor(order, { releaseId, date, extraText = '' } = {}) {
   // first — for every truck, not only own cargo; what was saved for the release / company is the
   // fallback when the documents name no place.
   const textDelivery = order.unloading || deliveryFromText(`${order.email?.subject || ''}\n${extraText}`);
-  const delivery = splitDelivery(textDelivery ? { place: textDelivery, address: '', extra: '' }
-    : saved.delivery || sameBuyer?.[1].delivery || { place: '', address: '', extra: '' });
+  // A place that is only a street address ("Taikos pr. 108B, LT-51165 Kaunas") on a release's
+  // truck is the buyer's own: the office writes the buyer on the first row and the address under
+  // it (its Rotogran CMRs, 2026-11-10). A farm's name and address is split over the rows as is.
+  const bareAddress = release && textDelivery && /\d/.test(textDelivery.split(',')[0]) && consignee[0];
+  const delivery = bareAddress ? { place: consignee[0], address: textDelivery, extra: '' }
+    : splitDelivery(textDelivery ? { place: textDelivery, address: '', extra: '' }
+      : saved.delivery || sameBuyer?.[1].delivery || { place: '', address: '', extra: '' });
 
   const bagKg = require('../../KIPIS_skills/PRK/navigateToCargo').getBagKg(order.cargo);
   const net = Number(order.weight) || 0;
@@ -100,12 +119,20 @@ async function draftFor(order, { releaseId, date, extraText = '' } = {}) {
   // Box 6–9 as Avilda writes it (owner, 2026-11-13, HBU731): "26 big bags   NPK TRĄŠOS" /
   // "YaraMila NPK 18-11-13(7), 600 kg BB (UKI)" / "Netto 15600 kg". The full product line the
   // operator last printed for this cargo is reused (goodsNames), else it is built from the name.
-  const product = (c.goodsNames || {})[name] || goodsName(name, order.bulk ? 0 : bagKg);
+  // The remembered line carries the bag size it was printed with; this truck's own goes in
+  // (none for bulk), so a 500 kg load never prints "600 kg BB".
+  const remembered = (c.goodsNames || {})[name];
+  const product = remembered ? withBag(remembered, order.bulk ? 0 : bagKg) : goodsName(name, order.bulk ? 0 : bagKg);
   const kind = /\bNPK\b/i.test(product) ? 'NPK TRĄŠOS' : 'TRĄŠOS';
+  // Bulk as the office's CMRs have it (Rotogran, 2026-11-10): the release number as the mark
+  // under box 6, then "Bulk (birios trąšos) - <product>"; no net line (gross is the weighed load).
+  const mark = release && /^\d[\d-]{3,}$/.test(release.id) ? release.id : '';
   const goods = order.bulk
-    ? [`Birios ${kind.toLowerCase()} (palaidas)`, product, net ? `Netto ${net} kg` : '']
+    ? [mark, `Bulk (birios trąšos) - ${product}`]
     : [`${bags ? `${bags} big bags ` : ''}${kind}`, product, net ? `Netto ${net} kg` : ''];
 
+  // Where it loads follows the terminal the dispatch email goes to (owner, 2026-11-16): KKT —
+  // Perkėlos g. 8, Ro-Ro — Minijos g. 180. Fixed in config/cmr.json; printing does not change it.
   const terminal = terminalFor({ vessel: order.loadsFrom?.vessel || release?.vessel || '', cargo: order.cargo });
   const loading = c.settings.loading[terminal] || { place: '', address: '' };
   const driver = (dispatchEmail.excelRow(fileDate, order.plateNorm) || {}).Driver || '';
@@ -116,13 +143,15 @@ async function draftFor(order, { releaseId, date, extraText = '' } = {}) {
     releaseId: release ? release.id : null,
     cmr: {
       number: nextNumber(c.settings.prefix || 'B'),
-      sender: four(sender), consignee: four(consignee), carrier: four(saved.carrier),
-      delivery: { place: delivery.place || '', address: delivery.address || '', extra: delivery.extra || '' },
+      sender: four(sender).map(tidy), consignee: four(consignee).map(tidy), carrier: four(saved.carrier).map(tidy),
+      delivery: { place: tidy(delivery.place), address: tidy(delivery.address), extra: tidy(delivery.extra) },
       loading: { place: loading.place, address: loading.address, date: todayString() },
       reservations: c.settings.reservations, documents: release ? release.text : '',
       goods: goods.filter(Boolean).map((text, i) => ({ text, indent: i > 0 })),
       statNo: hsCodeFor(order.cargo, c.hsCodes || {}), grossKg: gross ? String(gross) : '',
-      instructions: c.settings.instructions, establishedIn: c.settings.establishedIn, date: todayString(),
+      instructions: (order.bulk && c.settings.instructionsBulk) || c.settings.instructions,
+      special: shipmentFromText(extraText, order.plate),
+      establishedIn: c.settings.establishedIn, date: todayString(),
       driver, plates: String(order.plate || '').replace(/\/+/g, '/'),
     },
   };
@@ -149,6 +178,23 @@ function goodsName(name, bagKg) {
   return s && bagKg ? `${s}, ${bagKg} kg BB` : s;
 }
 
+// A remembered product line with this truck's bag size: "…, 600 kg BB (UKI)" + 500 →
+// "…, 500 kg BB (UKI)"; for bulk (0) the bag part is dropped. A line naming no bag is kept.
+function withBag(line, bagKg) {
+  const BAG = /,?\s*\b\d{3,4}\s*kg\s*BB\b/i;
+  return String(line || '').replace(BAG, bagKg ? `, ${bagKg} kg BB` : '').replace(/\s+/g, ' ').trim();
+}
+
+// Names and addresses written one way on every CMR, whatever the email or the saved line had:
+// single spaces, a space after a comma, and "g.4" → "g. 4" (street-type abbreviations).
+function tidy(s) {
+  return String(s || '')
+    .replace(/\s+/g, ' ')
+    .replace(/\s+,/g, ',').replace(/,(?=[^\s\d])/g, ', ')
+    .replace(/(^|\s)(g|pl|al|pr|skg|kel|a|k)\.(?=\d)/giu, '$1$2. ')
+    .trim();
+}
+
 function releaseBuyer(release) {
   return (release && release.buyer) || '';
 }
@@ -166,7 +212,6 @@ async function issue({ order, key, releaseId, terminal, cmr, remember = true }) 
     else if (key) c.releases[key] = { ...(c.releases[key] || {}), ...parties, ...(row ? { buyer: row.buyer } : {}) };
     const seller = row && row.seller;
     if (seller && cmr.sender.some(Boolean)) c.sellers[seller] = { ...(c.sellers[seller] || {}), sender: cmr.sender };
-    if (terminal && cmr.loading.place) c.settings.loading[terminal] = { place: cmr.loading.place, address: cmr.loading.address };
     const name = dispatchEmail.cargoName(order.cargo);
     if (name && cmr.statNo) c.hsCodes = { ...(c.hsCodes || {}), [name]: cmr.statNo };
     // The product line (2nd goods line) as the operator printed it, for this cargo's next CMR.
@@ -186,10 +231,9 @@ async function reprint(number) {
 // The CMRs printed for one order, newest first.
 const forOrder = orderId => register().filter(r => r.orderId === orderId).reverse();
 
-// How many paper copies (owner, 2026-11-11): CMR — Ro-Ro 5, KKT 1 (our archive; KKT gets it by
-// email); PRK — 1 for our archive, bulk too (owner, 2026-11-12: was 2; a second one is printed by
-// hand when needed).
-const copiesOf = ({ terminal }) => ({ cmr: terminal === 'kkt' ? 1 : 5, prk: 1 });
+// How many copies go in the file: 1 of each (owner, 2026-11-17; was CMR Ro-Ro 5 / KKT 1). More
+// paper copies are set in the print dialog. PRK — 1, bulk too (owner, 2026-11-12).
+const copiesOf = () => ({ cmr: 1, prk: 1 });
 
 // One PDF to print in one go: the CMR × its copies, then the PRK × its copies.
 async function printPack(parts) {
@@ -203,4 +247,4 @@ async function printPack(parts) {
   return Buffer.from(await out.save());
 }
 
-module.exports = { draftFor, issue, reprint, register, forOrder, copiesOf, printPack, deliveryFromText, hsCodeFor, goodsName, splitDelivery };
+module.exports = { draftFor, issue, reprint, register, forOrder, copiesOf, printPack, deliveryFromText, shipmentFromText, hsCodeFor, goodsName, splitDelivery, withBag, tidy };

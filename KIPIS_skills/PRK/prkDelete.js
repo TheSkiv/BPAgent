@@ -141,7 +141,7 @@ async function deleteOurDraft(page, number, ours, by, { finished = false } = {})
 
 // The daily cleanup (and its "run now" button). Reads KIPIS's PRK list filtered to Ruošiamas
 // (never truncated — readFullPrkList re-queries past the row cap), keeps the drafts PortSystem
-// itself saved for orders 2+ days old (orderStore.prkNumbersFiled — a person's draft is never on
+// itself saved for orders 2+ working days old (orderStore.prkNumbersFiled — a person's draft is never on
 // that list; today's and yesterday's are not on it either), and deletes them one by one. Each
 // deletion is logged and closes its order. The first failure stops the sweep: the page may be
 // in an unknown state.
@@ -154,7 +154,7 @@ async function sweepDrafts(page, by = 'daily cleanup', { minAgeDays = CLEANUP_MI
   const ours = orderStore.prkNumbersFiled({ minAgeDays });
   const { drafts } = await readFullPrkList({ limit: 500, statuses: [DRAFT_STATUS] });
   const targets = drafts.filter(d => ours.has(d.number));
-  console.log(`PRK cleanup: ${drafts.length} ${DRAFT_STATUS} draft(s) in KIPIS, ${targets.length} filed by PortSystem${minAgeDays ? ` for orders ${minAgeDays}+ days old` : ' (today\'s included)'}`);
+  console.log(`PRK cleanup: ${drafts.length} ${DRAFT_STATUS} draft(s) in KIPIS, ${targets.length} filed by PortSystem${minAgeDays ? ` for orders ${minAgeDays}+ working days old` : ' (today\'s included)'}`);
 
   const deleted = [], failed = [];
   for (const d of targets) {

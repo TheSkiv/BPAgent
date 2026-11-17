@@ -91,9 +91,11 @@ Submitted / Pateiktas        →  Anuliuoti (annul)   ❌ HUMAN ONLY — a live 
 2. **PortSystem created it** — its PRK number is on an order whose history shows PortSystem
    saved it ("PRK draft saved"). A PRK merely found in KIPIS and recorded on an order was made by
    a person: never delete a document a human made by hand.
-3. **Automatic daily run:** the order it belongs to is **2 or more days old** (and at most 30). A
-   PRK is always for today or tomorrow, so a draft whose order is two days old and still
-   Ruošiamas was not used; the daily run never touches today's or yesterday's drafts.
+3. **Automatic daily run:** the order it belongs to is **2 or more working days old** (Mon–Fri;
+   and at most 30 calendar days). A PRK is always for today or tomorrow, so a draft whose order
+   is two working days old and still Ruošiamas was not used; the daily run never touches today's
+   or yesterday's drafts, and a Friday draft stays until Tuesday (owner, 2026-11-16: Friday's
+   drafts for Monday's trucks were deleted on Monday morning).
    **The operator's "Delete all now" button** also takes today's and yesterday's unsubmitted
    drafts (operator, 2026-11-10) — its confirmation says so, including that drafts for trucks
    still waiting for Pateikti go too.
