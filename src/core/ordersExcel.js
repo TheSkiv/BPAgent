@@ -2,7 +2,7 @@ const XLSX    = require('xlsx');
 const ExcelJS = require('exceljs');
 const fs      = require('fs');
 const path    = require('path');
-const { todayFilePath } = require('./dateManager');
+const { todayFilePath, filePathFor } = require('./dateManager');
 const { findCargoInText } = require('./cargoList');
 const orderStore = require('./orderStore');
 
@@ -44,13 +44,13 @@ async function removeNotCheckRows() {
 
 const ORDERS_COLUMNS = ['Plate', 'Driver', 'Cargo', 'Weight', 'Sender', 'Received', 'Bulk', 'Gross Weight'];
 
-function ensureTodayExcel() {
-  const fp = todayFilePath();
+function ensureTodayExcel(date) {
+  const fp = filePathFor(date);
   if (fs.existsSync(fp)) return;
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([ORDERS_COLUMNS]), 'Orders');
   XLSX.writeFile(wb, fp);
-  console.log('Created today\'s Excel:', fp);
+  console.log(`Created the orders Excel for ${date || 'today'}:`, fp);
 }
 
 function normalizePlate(str) {
@@ -82,19 +82,29 @@ function getDriverForPlate(plate) {
 
 // Appends a row to today's orders Excel.
 // Returns { saved: true } or { skipped: true, reason: string }
-function appendOrderRow({ plate, driver, cargo, weight, sender, received, bulk }) {
-  ensureTodayExcel();
-  const fp = todayFilePath();
+// date: the load day's file (a truck for a later day); default today.
+function appendOrderRow({ plate, driver, cargo, weight, sender, received, bulk, date }) {
+  ensureTodayExcel(date);
+  const fp = filePathFor(date);
 
   // A truck still open (not done/cancelled) today blocks a repeat row — see the matching rule
   // in orderStore.ensureOrder for why. Once closed, a repeat is a legitimate second trip.
-  if (orderStore.activeOrderForPlate(plate)) return { skipped: true, reason: 'Truck already in pipeline (not done yet)' };
+  if (orderStore.activeOrderForPlate(plate, date)) return { skipped: true, reason: 'Truck already in pipeline (not done yet)' };
 
   const wb  = XLSX.readFile(fp);
   const ws  = wb.Sheets[wb.SheetNames[0]];
   const aoa = XLSX.utils.sheet_to_json(ws, { header: 1 });
   // Migrate existing files: add Bulk column to header if missing
   if (!aoa[0].includes('Bulk')) aoa[0].push('Bulk');
+  // The same email's row again (a truck back from the waiting list, 2026-11-24 KTU519//FD377) is
+  // not a second trip: one row per plate + received time + sender.
+  const norm = s => String(s || '').replace(/[\s/\\]+/g, '').toLowerCase();
+  const h = aoa[0];
+  const [pi, ri, si] = ['Plate', 'Received', 'Sender'].map(k => h.indexOf(k));
+  if (pi >= 0 && ri >= 0 && aoa.slice(1).some(r => norm(r[pi]) === norm(plate) && String(r[ri] || '') === String(received || '')
+    && (si < 0 || String(r[si] || '') === String(sender || '')))) {
+    return { skipped: true, reason: 'This email\'s row is already in today\'s Excel' };
+  }
   aoa.push([
     plate,
     driver    || '',
@@ -113,9 +123,9 @@ function appendOrderRow({ plate, driver, cargo, weight, sender, received, bulk }
 // Back-fills Cargo and/or Weight for an existing row whose plate matches — each field only
 // written when it's currently empty. Automated gap-filling (e.g. a re-processed email/PDF
 // revealing what a prior pass missed); never overwrites a value already present.
-function updateOrderCargo(plate, cargo, weight) {
+function updateOrderCargo(plate, cargo, weight, date) {
   if (!cargo && (weight === undefined || weight === '')) return false;
-  const fp = todayFilePath();
+  const fp = filePathFor(date);
   if (!fs.existsSync(fp)) return false;
 
   const wb  = XLSX.readFile(fp);
@@ -156,8 +166,8 @@ function updateOrderCargo(plate, cargo, weight) {
 // Updates cargo, weight, bulk and/or gross weight for an existing row by plate — an explicit
 // operator edit, so any field provided is overwritten outright (unlike updateOrderCargo's
 // back-fill-only rule).
-function updateOrderFields(plate, { cargo, weight, bulk, grossWeight } = {}) {
-  const fp = todayFilePath();
+function updateOrderFields(plate, { cargo, weight, bulk, grossWeight } = {}, date) {
+  const fp = filePathFor(date);
   if (!fs.existsSync(fp)) return false;
 
   const wb  = XLSX.readFile(fp);
@@ -211,8 +221,8 @@ function updateOrderFields(plate, { cargo, weight, bulk, grossWeight } = {}) {
 // S57 (owner, 2026-11-13): the operator corrects a truck's plates in its window (only the tractor
 // was read, or the truck changed on the phone). The row whose Plate is the old one gets the new
 // one — the PRK filler reads the plates from this row. Exact match first, else any shared plate.
-function renamePlate(oldPlate, newPlate) {
-  const fp = todayFilePath();
+function renamePlate(oldPlate, newPlate, date) {
+  const fp = filePathFor(date);
   if (!fs.existsSync(fp)) return false;
   const wb  = XLSX.readFile(fp);
   const ws  = wb.Sheets[wb.SheetNames[0]];

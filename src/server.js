@@ -53,7 +53,7 @@ setInterval(() => {
 
 // A PRK someone already filed for this truck (seen on the lot in KIPIS): the order is handled.
 function recordExistingPrk(order, plate, existingPrk) {
-  markDone(plate);
+  if (!order || !orderStore.isFuture(order.id)) markDone(plate);   // the done list is today's (a later day's truck: not)
   if (!order) return;
   const number = (existingPrk.match(/\d{6}-\d{6}-PRK/) || [null])[0];
   const status = (existingPrk.match(/\(([^)]+)\)/) || [null, 'exists'])[1];
@@ -67,7 +67,7 @@ function recordExistingPrk(order, plate, existingPrk) {
 // (human-only), then terminal@bpa.lt's dispatch email closes the order (ROADMAP A11).
 // markDone still blocks a second RUN PRK on the plate.
 function recordSavedDraft(order, plate, result) {
-  markDone(plate);
+  if (!order || !orderStore.isFuture(order.id)) markDone(plate);
   if (!order) return;
   orderStore.attachDocument(order.id, { type: 'PRK', number: result.prkNumber, status: result.prkStatus || 'Ruošiamas' });
   orderStore.setLoadsFrom(order.id, result.loadsFrom);
@@ -85,7 +85,7 @@ function auditFiling({ order, plate, actor, outcome, result = {}, error = null, 
     existingPrk: result.existingPrk || null,
     lot: result.loadsFrom?.lot || result.lot || null, owner: result.loadsFrom?.owner || null,
     fieldCheck: result.fieldCheck ? (result.fieldCheck.ok ? 'passed' : `failed: ${result.fieldCheck.issues.map(i => i.field).join(', ')}`) : null,
-    aiCheck: result.check ? (result.check.skipped ? 'skipped (bulk)' : result.check.ok === null ? `unavailable: ${result.check.summary}` : result.check.ok ? 'passed' : `failed: ${result.check.summary}`) : null,
+    aiCheck: result.check ? (result.check.skipped ? 'none (read-back only, S52/S71)' : result.check.ok === null ? `unavailable: ${result.check.summary}` : result.check.ok ? 'passed' : `failed: ${result.check.summary}`) : null,
     blocked: result.blocked || null, packagingWarning: result.packagingWarning || null,
     error: error ? String(error.message || error).split('\n')[0] : null, retried,
   };
@@ -113,6 +113,13 @@ function claimKipis() {
   if (isRunning) return false;
   isRunning = true;
   return true;
+}
+// S68: for someone waiting at the dashboard — waits up to maxMs for the running KIPIS job (a sync,
+// a filing) to finish, then claims. The Email preview gave "Another KIPIS job is running" at once.
+async function claimKipisWaiting(maxMs = 90 * 1000) {
+  const until = Date.now() + maxMs;
+  while (isRunning && Date.now() < until) await new Promise(r => setTimeout(r, 500));
+  return claimKipis();
 }
 
 // KIPIS session for the dashboard: 'main' | 'login' | 'closed' | 'error', and since when.
@@ -145,7 +152,10 @@ app.post('/open-kipis', async (req, res) => {
 });
 
 app.post('/run-prk', async (req, res) => {
-  const { value } = req.body;
+  // id (S64c): the card's own order — a truck of a later day is filed as itself, not as today's
+  // truck with that plate.
+  const byId = req.body?.id ? orderStore.getOrder(String(req.body.id)) : null;
+  const value = byId ? byId.plate : req.body?.value;
 
   if (!value) {
     return res.json({ status: 'error', message: 'Missing plate value' });
@@ -155,7 +165,8 @@ app.post('/run-prk', async (req, res) => {
     return res.json({ status: 'error', message: 'Already running. Wait for current job to finish.' });
   }
 
-  if (isDone(value)) {
+  if (byId?.docs?.PRK?.number) return res.json({ status: 'error', message: `${byId.plate} already has PRK ${byId.docs.PRK.number}` });
+  if (!(byId && orderStore.isFuture(byId.id)) && isDone(value)) {
     return res.json({ status: 'error', message: 'Plate already filed (marked done). Unmark it first to re-run.' });
   }
 
@@ -163,36 +174,19 @@ app.post('/run-prk', async (req, res) => {
   if (notReady) return res.json({ status: 'error', message: notReady });
 
   console.log(`Received request: run-prk | ${value}`);
+  // S71: RUN PRK files through fileOrder, like auto-filing — same data gate, PRK-list check, retry
+  // and failure record. A plate with no open order on the desk is not filed: nothing could record it.
+  orderStore.syncFromExcel();
+  const tracked = byId || orderStore.activeOrderForPlate(value);
+  if (!tracked) return res.json({ status: 'error', message: `${value} has no open truck on the desk — check the mail (RECHECK) or the plate` });
   if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
 
-  orderStore.syncFromExcel();
-  const tracked = orderStore.activeOrderForPlate(value);
-  if (tracked) orderStore.setState(tracked.id, 'filing', { actor: 'kipis', detail: 'run-prk started' });
-
   try {
-    const result = await kipisLoad.run({ plate: value, order: tracked });
-    if (result.submitted) {
-      recordSavedDraft(tracked, value, result);
-      console.log(`run-prk completed: PRK ${result.prkNumber} saved — waiting for Pateikti`);
-    } else if (result.existingPrk) {
-      recordExistingPrk(tracked, value, result.existingPrk);
-    } else if (result.blocked) {
-      if (tracked) {
-        orderStore.setState(tracked.id, 'failed', { actor: 'kipis', detail: `not saved — ${result.blocked}; form left open in KIPIS for review` });
-        orderStore.markFailure(tracked.id, 'data');
-      }
-      console.log(`run-prk stopped before Saugoti: ${result.blocked}`);
-    } else {
-      if (tracked) orderStore.setState(tracked.id, 'drafted', { actor: 'kipis', detail: 'form filled, not saved (dry run)' });
-      console.log('run-prk completed: form filled (dry run) — review and submit in KIPIS, not marked done');
-    }
-    auditFiling({ order: tracked, plate: value, actor: 'RUN PRK', result,
-      outcome: result.submitted ? 'saved' : result.existingPrk ? 'existing' : result.blocked ? 'blocked' : 'dry' });
-    res.json({ status: 'ok', submitted: result.submitted, prkNumber: result.prkNumber || null, blocked: result.blocked || null, existingPrk: result.existingPrk || null, needsLotOwners: !!result.needsLotOwners, check: result.check || null, fieldCheck: result.fieldCheck || null });
+    const r = await fileOrder(tracked, 'RUN PRK', { listed: await prkListForFiling(true, 'RUN PRK') });
+    if (r.outcome === 'failed') return res.json({ status: 'error', message: r.message });
+    res.json({ status: 'ok', submitted: r.outcome === 'saved', prkNumber: r.prkNumber || null, blocked: r.outcome === 'blocked' ? r.message : null, existingPrk: r.existingPrk || null, needsLotOwners: !!r.needsLotOwners });
   } catch (err) {
     console.error('run-prk failed:', err.message);
-    auditFiling({ order: tracked, plate: value, actor: 'RUN PRK', outcome: 'failed', error: err });
-    if (tracked) orderStore.setState(tracked.id, 'failed', { actor: 'kipis', detail: err.message });
     res.json({ status: 'error', message: err.message });
   } finally {
     isRunning = false;
@@ -240,12 +234,10 @@ app.get('/pipeline', (req, res) => {
   try {
     orderStore.syncFromExcel();
     const { queue, done } = orderStore.queueAndDone();
-    // A PRK is for today or tomorrow: yesterday's trucks whose PRK still waits for Pateikti or
-    // for its dispatch email stay on the desk until they are finished — or until the morning
-    // close (src/core/staleTrucks.js isCarried — keep the two filters alike).
-    const yesterday = orderStore.daysAgo(1);
-    const carried = orderStore.listOrders(yesterday)
-      .filter(o => (['drafted', 'submitted'].includes(o.state) && o.docs?.PRK?.number) || o.state === 'to_print');
+    // Yesterday's open trucks (src/core/staleTrucks.js, owner 2026-11-20): one with a PRK or to
+    // print whose email / gate pass names today stays on today's desk (carried); every other one
+    // is listed apart, for the dashboard's "From yesterday" tab — not closed, its buttons work.
+    const { carried, leftover } = require('./core/staleTrucks').splitYesterday();
     // A done truck stays done, even while its PRK has not loaded yet (owner, 2026-11-12: the
     // "waiting for the truck to load" rows of S32 were done trucks with nothing to act on) — the
     // Truck log and the truck window show the PRK status.
@@ -267,7 +259,8 @@ app.get('/pipeline', (req, res) => {
       lastFailure: o.lastFailure || null,
       plateAmend: o.plateAmend || null,   // S59: a PRK draft waiting for / failing its plate correction
       weightAmend: o.weightAmend || null, // S62: the same for a corrected weight
-      carried: orderStore.dateOf(o.id) === yesterday,
+      carried: orderStore.dateOf(o.id) === orderStore.daysAgo(1),
+      forToday: o.forToday || '',
       vessel: o.loadsFrom?.vessel || '',
       // The last thing that happened to the order — the dashboard shows it as the reason a truck
       // stopped (e.g. "not saved — lot choice — owner not confirmed …").
@@ -278,8 +271,14 @@ app.get('/pipeline', (req, res) => {
       messageId: o.email?.messageId || '',
       received: o.email?.received || '',
       updatedAt: o.updatedAt,
+      // How many transport documents the print opens (one tab each): the CMR, else the email's
+      // PDF važtaraščiai. Only for trucks that can reach printing (a PRK, or to print).
+      transportDocs: (o.docs?.PRK?.number || o.state === 'to_print') ? transportDocCount(o) : 0,
     });
-    res.json({ queue: [...queue, ...carried].map(shape), done: done.map(shape) });
+    // S64c: trucks of a later day, for the Tomorrow tab — real orders, every button working.
+    const later = orderStore.listFuture().filter(o => o.state !== 'needs_human' || o.docs?.PRK)
+      .map(o => ({ ...shape(o), forDay: orderStore.dateOf(o.id) }));
+    res.json({ queue: [...queue, ...carried].map(shape), done: done.map(shape), yesterday: leftover.map(shape), later });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -344,12 +343,12 @@ app.post('/queue/process-next', async (req, res) => {
   if (notReady) return res.json({ status: 'error', message: notReady });
 
   orderStore.syncFromExcel();
-  const next = orderStore.nextReadyNonBulk();
+  const next = orderStore.nextReadyNonBulk() || orderStore.futureDays().map(d => orderStore.nextReadyNonBulk(d)).find(Boolean);
   if (!next) return res.json({ status: 'empty', message: 'No ready non-bulk orders in the queue.' });
 
   if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
   try {
-    const r = await fileOrder(next, 'queue worker');
+    const r = await fileOrder(next, 'queue worker', { listed: await prkListForFiling(true, 'Next truck') });
     if (r.outcome === 'failed') return res.json({ status: 'error', order: next.id, plate: next.plate, message: r.message });
     res.json({ status: 'ok', order: next.id, plate: next.plate, submitted: r.outcome === 'saved', prkNumber: r.prkNumber || null, blocked: r.outcome === 'blocked' ? r.message : null, existingPrk: r.existingPrk || null, needsLotOwners: !!r.needsLotOwners });
   } finally {
@@ -370,14 +369,33 @@ function retryable(err) {
   return !err.saveClicked && TRANSIENT_ERROR.test(err.message || '');
 }
 
-async function fileOrder(order, actor) {
+// Every filing route goes through here (S71: RUN PRK and Next truck used to skip some checks).
+// listed: KIPIS's PRK list for the A5 check (see prkListForFiling); [] leaves it to the lot check.
+async function fileOrder(order, actor, { listed = [] } = {}) {
   const run = {};   // what the attempt saw, for the filing log (A13)
-  const r = await fileOrderOnce(order, actor, run);
+  const r = await fileOrderOnce(order, actor, run, listed);
   auditFiling({ order, actor, outcome: r.outcome, result: run.result || {}, error: run.error || null, retried: !!run.retried });
   return r;
 }
 
-async function fileOrderOnce(order, actor, run) {
+// The PRK list a filing checks first (A5). urgent (S50): someone is waiting — a list read in the
+// last 5 minutes, else none; the filing's own lot check (Rule 6) is then the guard.
+async function prkListForFiling(urgent, label) {
+  if (urgent) {
+    const fresh = lastListed.listed && Date.now() - lastListed.at < URGENT_LIST_MS;
+    console.log(`${label}: ${fresh ? `PRK list from ${Math.round((Date.now() - lastListed.at) / 1000)} s ago` : 'PRK list not read (operator waiting)'} — the lot check guards against a second PRK`);
+    return fresh ? lastListed.listed : [];
+  }
+  try {
+    return await readPrkList(getPage());
+  } catch (err) {
+    // Without the list, the lot check (Rule 6) still runs on every order; say so and go on.
+    console.warn(`${label}: could not read the KIPIS PRK list (${err.message}) — relying on the lot check`);
+    return [];
+  }
+}
+
+async function fileOrderOnce(order, actor, run, listed) {
   const missing = orderStore.missingForPrk(order);
   if (missing.length) {
     const message = `not filed — the order has no ${missing.join(', ')}; fill it in and it files by itself (KIPIS not touched)`;
@@ -386,9 +404,17 @@ async function fileOrderOnce(order, actor, run) {
     orderStore.markFailure(order.id, 'data');
     return { id: order.id, plate: order.plate, cargo: order.cargo, outcome: 'blocked', message };
   }
+  const base = { id: order.id, plate: order.plate, cargo: order.cargo };
+  const hit = listedPrkFor(order, listed);
+  if (hit) {
+    const existingPrk = `${hit.number} (${hit.status})`;
+    console.log(`${actor}: ${order.plate} already has ${existingPrk} in KIPIS's PRK list — not filing another`);
+    recordExistingPrk(order, order.plate, existingPrk);
+    run.result = { existingPrk: `${existingPrk} — from the KIPIS PRK list` };
+    return { ...base, outcome: 'existing', existingPrk };
+  }
   orderStore.setState(order.id, 'filing', { actor: 'kipis', detail: actor });
   console.log(`Queue: processing ${order.id} | ${order.plate}`);
-  const base = { id: order.id, plate: order.plate, cargo: order.cargo };
   try {
     let result;
     try {
@@ -412,7 +438,7 @@ async function fileOrderOnce(order, actor, run) {
       return { ...base, outcome: 'existing', existingPrk: result.existingPrk };
     }
     if (result.blocked) {
-      orderStore.setState(order.id, 'failed', { actor: 'kipis', detail: `not saved — ${result.blocked}; form left open in KIPIS for review` });
+      orderStore.setState(order.id, 'failed', { actor: 'kipis', detail: `not saved — ${result.blocked}${result.formOpen ? '; form left open in KIPIS for review' : ' (no KIPIS form was opened)'}` });
       orderStore.markFailure(order.id, 'data');
       return { ...base, outcome: 'blocked', message: result.blocked, needsLotOwners: !!result.needsLotOwners };
     }
@@ -443,9 +469,10 @@ async function fileAllReady(actor, { urgent = false } = {}) {
   const tried = new Set();
   let listed = null;   // A5: the PRKs KIPIS already has for the last 2 days, read once per batch
   for (;;) {
-    const next = orderStore.listOrders()
+    // S64c: trucks of a later day are filed too, after today's.
+    const next = [...orderStore.listOrders(), ...orderStore.listFuture()]
       .filter(o => orderStore.isFileable(o) && !tried.has(o.id))
-      .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''))[0];
+      .sort((a, b) => orderStore.isFuture(a.id) - orderStore.isFuture(b.id) || (a.createdAt || '').localeCompare(b.createdAt || ''))[0];
     if (!next) break;
     if (orderStore.missingForPrk(next).length) {
       tried.add(next.id);
@@ -455,29 +482,8 @@ async function fileAllReady(actor, { urgent = false } = {}) {
     const notReady = await kipisNotReady();
     if (notReady) { summary.stoppedBecause = notReady; break; }
     tried.add(next.id);
-    if (!listed && urgent) {
-      const fresh = lastListed.listed && Date.now() - lastListed.at < URGENT_LIST_MS;
-      listed = fresh ? lastListed.listed : [];
-      console.log(`Batch: ${fresh ? `PRK list from ${Math.round((Date.now() - lastListed.at) / 1000)} s ago` : 'PRK list not read (operator waiting)'} — the lot check guards against a second PRK`);
-    }
-    if (!listed) {
-      try {
-        listed = await readPrkList(getPage());
-      } catch (err) {
-        // Without the list, the lot check (Rule 6) still runs on every order; say so and go on.
-        console.warn(`Batch: could not read the KIPIS PRK list (${err.message}) — relying on the lot check`);
-        listed = [];
-      }
-    }
-    const hit = listedPrkFor(next, listed);
-    if (hit) {
-      console.log(`Batch: ${next.plate} already has ${hit.number} (${hit.status}) in KIPIS's PRK list — not filing another`);
-      recordExistingPrk(next, next.plate, `${hit.number} (${hit.status})`);
-      auditFiling({ order: next, actor, outcome: 'existing', result: { existingPrk: `${hit.number} (${hit.status}) — from the KIPIS PRK list` } });
-      summary.existing.push({ id: next.id, plate: next.plate, cargo: next.cargo, outcome: 'existing', existingPrk: `${hit.number} (${hit.status})` });
-      continue;
-    }
-    const r = await fileOrder(next, actor);
+    if (!listed) listed = await prkListForFiling(urgent, 'Batch');
+    const r = await fileOrder(next, actor, { listed });
     summary[r.outcome].push(r);
   }
   const counts = Object.entries(summary).filter(([k, v]) => Array.isArray(v) && v.length).map(([k, v]) => `${v.length} ${k}`).join(', ');
@@ -497,11 +503,22 @@ function listedPrkFor(order, listed) {
   const key = orderStore.normalizePlate(order.plate);
   if (!key) return null;
   const orderDay = orderStore.dateOf(order.id) || todayString();
-  const otherTrips = new Set([...orderStore.listOrders(), ...orderStore.listOrders(orderStore.daysAgo(1))]
-    .filter(o => o.id !== order.id && o.plateNorm === key && o.docs?.PRK?.number)
+  const otherTrips = new Set(orderStore.workDays().flatMap(d => orderStore.listOrders(d))
+    // A record of yesterday taken to today is this same trip: its draft belongs to today's order.
+    .filter(o => o.id !== order.id && o.plateNorm === key && o.docs?.PRK?.number
+      && !orderStore.handedOnDraft(o))
     .map(o => o.docs.PRK.number));
-  return listed.find(d => d.plateNorm.includes(key) && !otherTrips.has(d.number)
-    && !(d.created < orderDay && PRK_OVER.test(String(d.status || '').trim()))) || null;
+  // A trip of the same plate already done with no PRK number on it (the terminal's email confirmed
+  // it) owns a finished PRK in the list. KTU519//FD377, 2026-11-24: its second order of the day
+  // took the morning's Užbaigtas 261124-000553-PRK and was marked done without loading.
+  const doneBlind = orderStore.listOrders(orderDay)
+    .filter(o => o.id !== order.id && o.plateNorm === key && o.state === 'done' && !o.docs?.PRK?.number).length;
+  const over = d => PRK_OVER.test(String(d.status || '').trim());
+  const mine = listed.filter(d => d.plateNorm.includes(key) && !otherTrips.has(d.number) && !(d.created < orderDay && over(d))
+    && !/i[šs]trint/i.test(String(d.status || '')));   // a deleted draft is nobody's PRK
+  const finished = mine.filter(over);
+  const theirs = doneBlind && finished.length <= doneBlind ? new Set(finished.map(d => d.number)) : new Set();
+  return mine.find(d => !theirs.has(d.number)) || null;
 }
 
 // ── A12: filing without a click ──────────────────────────────────────────────
@@ -532,7 +549,7 @@ async function autoBlocked(quietMs = OPERATOR_QUIET_MS) {
 async function autoFile(reason, quietMs) {
   if (isRunning) return;
   orderStore.syncFromExcel();   // RECHECK writes new orders to today's Excel first
-  const ready = orderStore.listOrders().some(orderStore.isFileable);
+  const ready = [...orderStore.listOrders(), ...orderStore.listFuture()].some(orderStore.isFileable);
   if (!ready) return;
   const blocked = await autoBlocked(quietMs);
   if (blocked) {
@@ -602,6 +619,12 @@ async function syncWithKipis(reason, automatic, quietMs) {
     const listed = await readPrkList(page, { fresh: !automatic || quietMs !== undefined });
     const changed = applyKipisList(listed, { recordExistingPrk });
     if (changed.length) console.log(`KIPIS sync (${reason}): ${changed.join('; ')}`);
+    // S68 (owner, 2026-11-23: "pull and save the PRK the moment he finds the change"): a PRK the
+    // sync has just seen leave Ruošiamas is fetched in the same turn — not on a later tick that
+    // waits for a quiet KIPIS window, and also after the dashboard's button (it fetched nothing).
+    const recent = orderStore.workDays().flatMap(d => orderStore.listOrders(d));
+    const waitingPdfs = recent.filter(o => needsPrkPdf(o) && pdfDue(o)).slice(0, 5);
+    if (waitingPdfs.length) await fetchPdfs(page, waitingPdfs);
     // S41 (owner, 2026-11-12): our drafts a colleague's PRK made unnecessary are deleted here, by
     // themselves — replaced by a colleague's submitted PRK, or the truck done and emailed (the
     // former "Delete these" button's case). Rule 7; each draft re-checked as Ruošiamas before Šalinti.
@@ -674,11 +697,20 @@ async function prkPdfFor(order) {
 // The transport document for the print pack: the truck's CMR, or — without one — the
 // važtaraščiai that came with the order email, the release added where it is missing.
 // { buffers: [Buffer], label } ; label '' when there is none.
+// The count transportDocsFor will give, from the stored email only (no KIPIS, no mail server).
+function transportDocCount(order) {
+  if (cmr.forOrder(order.id).length) return 1;
+  const id = order.email?.messageId;
+  if (!id || order.email?.from === 'KIPIS') return 0;
+  const email = findByMessageId(id, orderStore.dateOf(order.id)) || {};
+  return (email.attachments || []).filter(a => /\.pdf$/i.test(a.filename || a.attachmentId || '')).length;
+}
+
 async function transportDocsFor(order, cmrPdf) {
-  if (cmrPdf) return { buffers: [cmrPdf], label: 'CMR' };
+  if (cmrPdf) return { buffers: [cmrPdf], label: 'CMR', kind: 'CMR' };
   const email = (await orderEmail(order)) || {};
   const pdfs = (email.attachments || []).filter(a => /\.pdf$/i.test(a.filename || a.attachmentId || ''));
-  if (!pdfs.length) return { buffers: [], label: '' };
+  if (!pdfs.length) return { buffers: [], label: '', kind: '' };
   const { releases } = await releaseStamp.releasesFor(order).catch(() => ({ releases: [] }));
   const buffers = [];
   let unstamped = 0;
@@ -689,15 +721,24 @@ async function transportDocsFor(order, cmrPdf) {
       buffers.push(r.buffer);
     } catch { /* an unreadable attachment is left out; the note counts what is in */ }
   }
-  return { buffers, label: `važtaraštis${buffers.length > 1 ? ` (${buffers.length})` : ''}${unstamped ? ' — release not added, pick it in the truck window' : ''}` };
+  return { buffers, kind: 'važtaraštis', label: `važtaraštis${buffers.length > 1 ? ` (${buffers.length})` : ''}${unstamped ? ' — release not added, pick it in the truck window' : ''}` };
 }
 
 // CMR or važtaraštis × 1, then PRK × 1, as one PDF. X-Pack-Note says
 // what is in it.
 // part (S42): 'transport' — only the CMR / važtaraščiai; 'prk' — only the PRK; none — both.
-async function sendPack(res, order, cmrPdf, terminal, part = null) {
+async function sendPack(res, order, cmrPdf, terminal, part = null, doc = null) {
   const copies = cmr.copiesOf({ terminal, bulk: order.bulk });
   const docs = part === 'prk' ? { buffers: [], label: '' } : await transportDocsFor(order, cmrPdf);
+  res.setHeader('X-Pack-Docs', String(docs.buffers.length));
+  if (doc !== null) {
+    if (!docs.buffers[doc]) return res.status(404).type('text/plain').send(`${order.plate} has no transport document ${doc + 1} (it has ${docs.buffers.length}).`);
+    const one = await cmr.printPack([{ buffer: docs.buffers[doc], copies: copies.cmr }]);
+    const name = docs.buffers.length > 1 ? `${docs.kind} ${doc + 1} of ${docs.buffers.length}` : docs.kind;
+    res.setHeader('X-Pack-Note', encodeURIComponent(`${name} × ${copies.cmr}`));
+    res.setHeader('Content-Disposition', `inline; filename="${order.plate.replace(/[^\w-]/g, '_')} ${doc + 1}.pdf"`);
+    return res.type('application/pdf').send(one);
+  }
   const prk = part === 'transport' ? {} : await prkPdfFor(order);
   if (part === 'transport' && !docs.buffers.length) return res.status(404).type('text/plain').send(`No CMR or važtaraštis for ${order.plate} — make the CMR in its window, then print again.`);
   if (part === 'prk' && !prk.buffer) return res.status(404).type('text/plain').send(`No PRK to print for ${order.plate} (${prk.why}).`);
@@ -742,14 +783,18 @@ app.get('/dispatch/preview', async (req, res) => {
   const number = order.docs.PRK.number;
   try {
     if (!quick && (!dispatchPdfs.has(order.id) || dispatchPdfs.get(order.id).number !== number)) {
-      if (isRunning) return res.json({ status: 'error', message: 'Another KIPIS job is running — try again in a moment.' });
       const notReady = await kipisNotReady();
-      if (notReady) return res.json({ status: 'error', message: notReady });
-      if (!claimKipis()) return res.json({ status: 'error', message: KIPIS_BUSY });
+      if (notReady) { console.warn(`Email preview ${order.plate}: PRK PDF not fetched — ${notReady}`); return res.json({ status: 'error', message: notReady }); }
+      if (!await claimKipisWaiting()) { console.warn(`Email preview ${order.plate}: PRK PDF not fetched — KIPIS busy for 90 s`); return res.json({ status: 'error', message: KIPIS_BUSY }); }
       try {
         const page = getPage();
         const pdf = await withAutomation(page, () => prkPdf.fetchPrkPdf(page, number));
         dispatchPdfs.set(order.id, { number, filename: pdf.filename, buffer: pdf.buffer });
+        orderStore.setPrkPdfFetched(order.id, number);
+        console.log(`Email preview ${order.plate}: PRK ${number} fetched on demand`);
+      } catch (err) {
+        console.warn(`Email preview ${order.plate}: PRK ${number} PDF fetch failed — ${err.message}`);
+        throw err;
       } finally {
         isRunning = false;
       }
@@ -828,7 +873,7 @@ app.post('/dispatch/send', async (req, res) => {
 // 10+ minutes later, at most twice — then it stays for the operator.
 const RETRY_AFTER_MS = 10 * 60 * 1000;
 function retryStopped() {
-  for (const o of orderStore.listOrders()) {
+  for (const o of [...orderStore.listOrders(), ...orderStore.listFuture()]) {
     if (o.state !== 'failed' || o.bulk || o.lastFailure?.kind !== 'transient') continue;
     if (Date.now() - new Date(o.lastFailure.at).getTime() < RETRY_AFTER_MS) continue;
     const n = o.lastFailure.autoRetries + 1;
@@ -846,7 +891,7 @@ function retryStopped() {
 const LOT_STOP = /not saved — (lot choice|order source) — /;
 function requeueLotStops(what) {
   const back = [];
-  for (const o of orderStore.listOrders()) {
+  for (const o of [...orderStore.listOrders(), ...orderStore.listFuture()]) {
     if (o.state !== 'failed' || o.docs?.PRK?.number) continue;
     if (!LOT_STOP.test((o.history || []).slice(-1)[0]?.detail || '')) continue;
     if (!o.lastFailure) orderStore.markFailure(o.id, 'data');   // stopped before failures were recorded
@@ -882,7 +927,10 @@ const inShift = () => { const h = new Date().getHours(); return h >= AUTO_FILE_H
 const prkPrinted = o => !!o.printedAt || (o.printedParts || []).includes('prk');
 function needsPrkPdf(o) {
   const number = o.docs?.PRK?.number;
-  if (!number || dispatchPdfs.get(o.id)?.number === number || o.prkPdfFetched === number) return false;
+  if (!number || dispatchPdfs.get(o.id)?.number === number) return false;
+  // S68: the mark stops a restart from fetching every PDF again — except a bagged truck still
+  // waiting for its email: its PDF is needed for Send (after a restart it was missing).
+  if (o.prkPdfFetched === number && (o.bulk || o.state !== 'submitted' || o.dispatchSent)) return false;
   if (o.bulk) {
     const status = String(o.docs.PRK.status || '');
     return !prkPrinted(o) && o.state !== 'cancelled'
@@ -911,13 +959,19 @@ const pdfDue = o => {
 };
 
 async function prepareDispatches() {
-  const recent = [...orderStore.listOrders(), ...orderStore.listOrders(orderStore.daysAgo(1))];
+  const recent = orderStore.workDays().flatMap(d => orderStore.listOrders(d));
   dropPrintedPdfs(recent);
   const waiting = recent.filter(o => needsPrkPdf(o) && pdfDue(o)).slice(0, 3);
   if (!waiting.length || await autoBlocked(AFTER_PATEIKTI_QUIET_MS)) return;   // the operator has just pressed Pateikti: a short wait is enough
   if (!claimKipis()) return;
   try {
-    const page = getPage();
+    await fetchPdfs(getPage(), waiting);
+  } finally {
+    isRunning = false;
+  }
+}
+// The PRK PDFs of these orders, into memory. Must be called with isRunning held.
+async function fetchPdfs(page, waiting) {
     for (const o of waiting) {
       const number = o.docs.PRK.number;
       try {
@@ -934,9 +988,6 @@ async function prepareDispatches() {
         console.error(`Preparing a dispatch email failed (${o.plate}, try ${tries} of ${PDF_MAX_TRIES}${tries >= PDF_MAX_TRIES ? ' — left for Print / Send email' : ''}):`, err.message);
       }
     }
-  } finally {
-    isRunning = false;
-  }
 }
 
 // The shift tick, once a minute 08:00–18:00. It used to be a round every 15 minutes: after a KIPIS
@@ -981,13 +1032,6 @@ async function shiftTick() {
 }
 setInterval(shiftTick, 60 * 1000);
 setTimeout(shiftTick, 10 * 1000);   // and right after start
-
-// Yesterday's unfinished trucks leave the desk each morning unless ordered for a later day
-// (owner, 2026-11-17) — src/core/staleTrucks.js. Its own timer: not tied to the shift hours.
-const staleTrucks = require('./core/staleTrucks');
-const staleTick = () => { try { staleTrucks.morningTick(); } catch (err) { console.error('Morning close:', err.message); } };
-setInterval(staleTick, 60 * 1000);
-setTimeout(staleTick, 15 * 1000);
 
 // Mail is checked by the server itself (operator, 2026-11-10 — reverses D1): every
 // MAIL_CHECK_MINUTES (default 5; 0 turns it off), round the clock, because a check reads today's
@@ -1380,6 +1424,36 @@ app.get('/kipis/lots', async (req, res) => {
   }
 });
 
+// ── HELM AG stock ledger (public/stock.html) ─────────────────────────────────
+// PortSystem's own copy of the HELM stock report (helmStock.js); Done trucks add their lines.
+const helmStock = require('./core/helmStock');
+const helmStockRoute = fn => (req, res) => {
+  try { res.json({ status: 'ok', ...(fn(req.body || {}, req) || {}) }); }
+  catch (err) { res.status(400).json({ status: 'error', message: err.message }); }
+};
+// A Done line's Loading Date becomes the day its release's CMR batch email went out (cmrBatches.js).
+// The page waits at most a few seconds for the mailbox; a slow one is caught up next time.
+const cmrBatchScan = (ms = 8000) => Promise.race([require('./core/cmrBatches').scan(), new Promise(r => setTimeout(r, ms))]);
+app.get('/helm-stock/data', async (req, res) => { await cmrBatchScan(); res.json(helmStock.summary()); });
+app.get('/helm-stock/block/:id', helmStockRoute((b, req) => ({ lines: helmStock.blockLines(req.params.id) })));
+app.post('/helm-stock/assign', helmStockRoute(b => { helmStock.assignPending(b.orderId, b.blockId, b.netKg); }));
+app.post('/helm-stock/dismiss', helmStockRoute(b => { helmStock.dismissPending(b.orderId); }));
+app.post('/helm-stock/line/update', helmStockRoute(b => { helmStock.updateLine(b.blockId, b.lineId, b.fields || {}); }));
+app.post('/helm-stock/line/delete', helmStockRoute(b => { helmStock.deleteLine(b.blockId, b.lineId); }));
+app.post('/helm-stock/block/add', helmStockRoute(b => ({ id: helmStock.addBlock(b) })));
+app.post('/helm-stock/block/update', helmStockRoute(b => { helmStock.updateBlock(b.id, b); }));
+app.get('/helm-stock/export.xlsx', async (req, res) => {
+  try {
+    await cmrBatchScan(20000);
+    const buf = await require('./core/helmStockExcel').writeBuffer();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="HELM AG STOCK REPORT BULK+BB ${todayString()}.xlsx"`);
+    res.send(Buffer.from(buf));
+  } catch (err) {
+    res.status(500).send(`Could not build the stock report: ${err.message}`);
+  }
+});
+
 // ── Lots & owners page (public/lots.html) ────────────────────────────────────
 // Which owner each KIPIS lot belongs to, and which buyer / own cargo each ordering company loads
 // (owners.js, lotRegistry.js). Everything here can be changed by hand at any time.
@@ -1672,16 +1746,27 @@ app.post('/cmr/print', async (req, res) => {
     documents: str(c.documents),
     goods: (Array.isArray(c.goods) ? c.goods : []).slice(0, 10).map((g, i) => ({ text: str(g.text ?? g), indent: i > 0 })),
     statNo: str(c.statNo), grossKg: str(c.grossKg),
+    weights: (Array.isArray(c.weights) ? c.weights : []).slice(0, 4)
+      .map(w => ({ release: str(w?.release).trim().slice(0, 30), kg: str(w?.kg).replace(/\s+/g, '') }))
+      .filter(w => w.release || w.kg),
     instructions: (Array.isArray(c.instructions) ? c.instructions : []).slice(0, 3).map(str),
     special: str(c.special),
     establishedIn: str(c.establishedIn), date: str(c.date), driver: str(c.driver), plates: str(c.plates),
   };
   if (!data.number) return res.status(400).json({ error: 'The CMR needs a number' });
   if (cmr.register().some(r => r.number === data.number)) return res.status(400).json({ error: `CMR ${data.number} was already printed — use another number or print it again from the register` });
+  if (data.weights.length) {
+    if (data.weights.length < 2) return res.status(400).json({ error: 'Weight per release: give two lines (release and kg), or none' });
+    if (data.weights.some(w => !w.release || !/^\d+$/.test(w.kg) || !(Number(w.kg) > 0))) return res.status(400).json({ error: 'Weight per release: each line is a release number and a weight in whole kg, e.g. 291568 3200' });
+    const sum = data.weights.reduce((s, w) => s + Number(w.kg), 0);
+    if (String(sum) !== data.grossKg.replace(/\s+/g, '')) return res.status(400).json({ error: `Weight per release adds up to ${sum} kg, box 11 says ${data.grossKg || 'nothing'} — make them agree` });
+  }
   try {
     const term = ['kkt', 'roro'].includes(terminal) ? terminal : null;
     const { pdf } = await cmr.issue({ order, key: str(key), releaseId: releaseId ? str(releaseId) : null, terminal: term, cmr: data, remember: remember !== false });
-    console.log(`CMR ${data.number} printed for ${order.plate}`);
+    console.log(`CMR ${data.number} printed for ${order.plate}${data.weights.length ? ` — ${data.weights.map(w => `${w.release}: ${w.kg} kg`).join(', ')}` : ''}`);
+    // A Done truck's HELM stock line(s) follow the CMR: its number, one line per release.
+    try { require('./core/helmStock').followCmr(order); } catch (err) { console.warn(`HELM stock: lines for ${order.plate} not updated from CMR ${data.number}: ${err.message}`); }
     // The CMR alone, 1 copy (owner, 2026-11-17): the PRK prints from the Print step / Print pack.
     await sendPack(res, order, pdf, term, 'transport');
   } catch (err) {
@@ -1728,7 +1813,10 @@ app.get('/order/print-pack', async (req, res) => {
   const cmrPdf = last ? await cmr.reprint(last.number) : null;
   const terminal = last?.terminal || require('./core/terminals').terminalFor({ vessel: order.loadsFrom?.vessel || '', cargo: order.cargo });
   const part = ['transport', 'prk'].includes(req.query.part) ? req.query.part : null;
-  try { await sendPack(res, order, cmrPdf, terminal, part); } catch (err) { res.status(500).send(`Could not make the print pack: ${err.message}`); }
+  // doc (owner, 2026-11-24: "for trucks with several Vaztarastis/CMR rather open them in two
+  // separate tabs"): one transport document by its index, for its own tab.
+  const doc = part === 'transport' && /^\d+$/.test(String(req.query.doc ?? '')) ? Number(req.query.doc) : null;
+  try { await sendPack(res, order, cmrPdf, terminal, part, doc); } catch (err) { res.status(500).send(`Could not make the print pack: ${err.message}`); }
 });
 
 // The Print step: the operator opened the print pack from it → printed, and the truck is done.
@@ -1797,7 +1885,7 @@ app.post('/order/plate', async (req, res) => {
 // change and on every shift tick, so one that met a busy KIPIS is done on the next free minute.
 // Returns [{ id, plate, prk, ok, detail }] for the ones tried; a busy / blocked KIPIS → [].
 async function processPlateAmends({ only = null, quietMs = OPERATOR_QUIET_MS } = {}) {
-  const todo = [...orderStore.listOrders(), ...orderStore.listOrders(orderStore.daysAgo(1))]
+  const todo = orderStore.workDays().flatMap(d => orderStore.listOrders(d))
     .filter(o => o.plateAmend && !o.plateAmend.error && (!only || o.id === only));
   if (!todo.length) return [];
   const blocked = await autoBlocked(quietMs);
@@ -1840,7 +1928,7 @@ async function processPlateAmends({ only = null, quietMs = OPERATOR_QUIET_MS } =
 // corrected in KIPIS — our own Ruošiamas drafts only, opened from the Ruošiamas list; the weight
 // is worked out again from the order at that moment. Same shape as processPlateAmends.
 async function processWeightAmends({ only = null, quietMs = OPERATOR_QUIET_MS } = {}) {
-  const todo = [...orderStore.listOrders(), ...orderStore.listOrders(orderStore.daysAgo(1))]
+  const todo = orderStore.workDays().flatMap(d => orderStore.listOrders(d))
     .filter(o => o.weightAmend && !o.weightAmend.error && (!only || o.id === only));
   if (!todo.length) return [];
   const blocked = await autoBlocked(quietMs);
@@ -1906,8 +1994,16 @@ app.post('/set-cargo', async (req, res) => {
     // '' clears it — then the PRK computes it (weight + 1 kg per bag).
     if (grossWeight !== undefined) fields.grossWeight = String(grossWeight).trim();
 
-    const updated = updateOrderFields(plate, fields);
-    if (updated) {
+    // A truck of an earlier day is not in today's orders Excel: its own record is updated (owner,
+    // 2026-11-20 — EZV710//DJ700 from 19.11 could not be corrected). The PRK filler reads only
+    // today's Excel, so nothing else needs it.
+    const own = id && orderStore.getOrder(String(id));
+    const earlier = own && orderStore.dateOf(own.id) < todayString();
+    // S64c: a truck of a later day — its row in that day's Excel (the filer reads it), then its record below.
+    const later = own && orderStore.isFuture(own.id) ? orderStore.dateOf(own.id) : undefined;
+    const updated = earlier ? !!orderStore.updateOrderFields(own.id, fields) : updateOrderFields(plate, fields, later);
+    if (updated && earlier) console.log(`Manual order edit: ${plate} (${own.id}, ${orderStore.dateOf(own.id)}) — ${JSON.stringify(fields)}`);
+    else if (updated) {
       console.log(`Manual order edit: ${plate} →${resolvedCargo ? ' ' + resolvedCargo : ''}${weight !== undefined ? ' ' + weight + 'kg' : ''}${grossWeight !== undefined ? ' gross ' + grossWeight + 'kg' : ''}${bulk ? ' [BULK]' : ''}`);
       if (id) orderStore.updateOrderFields(id, fields);
     }
@@ -1943,7 +2039,8 @@ app.post('/order/loaded-weight', (req, res) => {
   if (order.docs?.PRK?.number) return res.status(400).json({ error: `This truck already has PRK ${order.docs.PRK.number}` });
   const kg = Math.round(Number(String(req.body.kg ?? '').replace(/[\s,]/g, '').replace(/t$/i, '')));
   if (!(kg >= 1000 && kg <= 60000)) return res.status(400).json({ error: 'The loaded weight must be in kg, between 1 000 and 60 000' });
-  const inExcel = orderStore.dateOf(order.id) === todayString() && updateOrderFields(order.plate, { weight: String(kg), grossWeight: String(kg) });
+  const day = orderStore.dateOf(order.id);   // today's truck, or one for a later day (its own day's file)
+  const inExcel = day >= todayString() && updateOrderFields(order.plate, { weight: String(kg), grossWeight: String(kg) }, day);
   if (!inExcel) return res.json({ status: 'error', message: `The weight was not saved: ${order.plate} is not in today's orders file, so its PRK cannot be filed automatically — file it by hand in KIPIS.` });
   orderStore.setLoadedWeight(order.id, kg);
   console.log(`Loaded weight: ${order.plate} ${kg} kg — PRK next`);
@@ -1953,6 +2050,28 @@ app.post('/order/loaded-weight', (req, res) => {
 
 // The legacy POST /run (ran kipisLoad with no session or busy check) was removed 2026-11-11 —
 // nothing called it. Filing goes through /run-prk and the queue.
+
+// A restart in the middle of a filing (MML748//SN218, 2026-11-24 10:23: the process was stopped
+// while the lot was being chosen) left the truck in "filing" for good — the dashboard showed it as
+// working, and nothing picks up a "filing" truck. Nothing is filing when the process starts, so such
+// a truck is "not filed" now: with no PRK it is a transient stop and the automatic retry takes it
+// (A10 — that round reads KIPIS's PRK list first, so a draft saved just before the stop is adopted,
+// not filed twice). One that already has a PRK waits for Pateikti as a draft.
+function recoverInterruptedFilings() {
+  for (const date of orderStore.workDays()) {
+    for (const o of orderStore.listOrders(date)) {
+      if (o.state !== 'filing') continue;
+      if (o.docs?.PRK?.number) {
+        orderStore.setState(o.id, 'drafted', { actor: 'system', date, detail: `the filing was interrupted by a restart; PRK ${o.docs.PRK.number} is on it — waiting for Pateikti` });
+      } else {
+        orderStore.setState(o.id, 'failed', { actor: 'system', date, detail: 'Filing interrupted by a PortSystem restart — will be tried again automatically' });
+        orderStore.markFailure(o.id, 'transient', { date });
+      }
+      console.log(`Startup: ${o.plate} (${o.id}) was left in "filing" by a restart — ${o.docs?.PRK?.number ? 'drafted' : 'not filed, retried automatically'}`);
+    }
+  }
+}
+try { recoverInterruptedFilings(); } catch (err) { console.warn(`Startup: interrupted filings not checked — ${err.message}`); }
 
 const PORT = 3001;
 app.listen(PORT, () => {

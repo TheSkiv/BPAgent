@@ -60,12 +60,17 @@ function identityKey(plate, messageId, cargo) {
 }
 
 const senderAddress = from => (String(from || '').match(/<([^>]+)>/) || [, from || ''])[1].trim().toLowerCase();
-// "RE: Fw: : Release 291568  DAP" and "Release 291568 DAP" are one thread.
-const threadSubject = s => String(s || '').replace(/^(\s*(re|fw|fwd|aw|sv|ats|pers)\s*:|\s*[:\-–—]+)+/i, '').replace(/\s+/g, ' ').trim().toLowerCase();
+// "RE: Fw: : Release 291568  DAP" and "Release 291568 DAP" are one thread. Lithuanian Outlook
+// writes "Ats.:" / "Pers.:" with a dot (2026-11-19: KCR198//NL033 replies became new orders).
+const threadSubject = s => String(s || '').replace(/^(\s*(re|fw|fwd|aw|sv|ats|pers)\.?\s*:|\s*[:\-–—]+)+/i, '').replace(/\s+/g, ' ').trim().toLowerCase();
 
-function ensureOrder({ plate, cargo, weight, bulk, grossWeight, sender, received, messageId, subject, state }) {
+// date: the load day (YYYY-MM-DD) — a truck whose email gives a later day is an order of that day
+// from the start, in that day's file (owner, 2026-11-24: "make the loads in Tomorrow be as
+// interactable as for Today"). Default today.
+function ensureOrder({ plate, cargo, weight, bulk, grossWeight, sender, received, messageId, subject, state, date }) {
   if (!plate) return null;
-  const db = load();
+  const day = date || todayString();
+  const db = load(day);
 
   // A truck still open (anywhere from received through gate_pass_ordered) blocks a same-day
   // repeat entirely, regardless of source email — Transwina reply-threads often re-quote an old
@@ -89,7 +94,7 @@ function ensureOrder({ plate, cargo, weight, bulk, grossWeight, sender, received
 
   db.seq += 1;
   const order = {
-    id:        `${todayString()}-${String(db.seq).padStart(3, '0')}`,
+    id:        `${day}-${String(db.seq).padStart(3, '0')}`,
     key,
     plate,
     plateNorm: normalizePlate(plate),
@@ -106,9 +111,28 @@ function ensureOrder({ plate, cargo, weight, bulk, grossWeight, sender, received
   };
   logHistory(order, 'intake', 'created', `plate ${plate}`);
   db.orders.push(order);
-  save(db);
+  save(db, day);
   return order;
 }
+
+// A record taken to another day (today, or a later day — S64c) whose PRK draft went with it: the
+// order it went to owns that draft. setState writes the note as "drafted → cancelled — taken to
+// …", so the test is not anchored to the start (it was, and never matched — 2026-11-24, KTU519).
+const handedOnDraft = o => o.state === 'cancelled' && (o.history || []).some(h =>
+  /(^|— )taken to (today|\d{4}-\d\d-\d\d)/.test(h.detail || '') && /PRK draft .* goes with it/.test(h.detail || ''));
+
+// Days after today that already have orders (trucks whose email gives a later day), oldest first.
+function futureDays() {
+  const today = todayString();
+  try {
+    return fs.readdirSync(DATA_DIR).map(f => (f.match(/^orders_state_(\d{4}-\d{2}-\d{2})\.json$/) || [])[1])
+      .filter(d => d && d > today).sort();
+  } catch { return []; }
+}
+const listFuture = () => futureDays().flatMap(d => listOrders(d));
+// The days whose trucks are still worked on: today, yesterday, and every later day with orders.
+const workDays = () => [todayString(), daysAgo(1), ...futureDays()];
+const isFuture = id => (dateOf(id) || '') > todayString();
 
 // S57 (owner, 2026-11-13): the operator corrects the plates in the truck's window — the email gave
 // only the tractor, or the truck changed on the phone. The plates entered are the ones filed into
@@ -292,6 +316,9 @@ function setPrinted(id, { date, what = '', part = null } = {}) {
     order.state = 'done';
   }
   save(db, date);
+  if (finished) {
+    try { require('./helmStock').recordDone(order); } catch (err) { console.warn(`HELM stock: ${order.plate} not recorded — ${err.message}`); }
+  }
   return order;
 }
 
@@ -316,6 +343,13 @@ function setState(id, state, { actor = 'system', detail = '', date, noPrint = fa
   order.state = state;
   logHistory(order, actor, 'state', `${from} → ${state}${detail ? ' — ' + detail : ''}`);
   save(db, date);
+  // The HELM stock ledger follows Done; a failure there must not undo or block the state change.
+  if ((state === 'done') !== (from === 'done')) {
+    try {
+      const helmStock = require('./helmStock');
+      if (state === 'done') helmStock.recordDone(order); else helmStock.unrecordDone(order.id);
+    } catch (err) { console.warn(`HELM stock: ${order.plate} not recorded — ${err.message}`); }
+  }
   return order;
 }
 
@@ -477,6 +511,9 @@ function prkNumbersFiled({ minAgeDays = 0, maxAgeDays = 30 } = {}) {
     const date = f.slice('orders_state_'.length, -'.json'.length);
     if (date > newest || date < oldest) continue;
     for (const o of load(date).orders) {
+      // A record taken to today with its draft (2026-11-24): today's order owns that draft now —
+      // it is watched and cleaned up from there, not from the closed record of yesterday.
+      if (handedOnDraft(o)) continue;
       const savedByUs = n => n && (o.history || []).some(h => /PRK draft saved/.test(h.detail || '') && (h.detail || '').includes(n));
       // emailed: the truck's dispatch email is known to have gone out — sent from the dashboard,
       // or the terminal's copy closed the order (often after a colleague filed their own PRK).
@@ -538,9 +575,13 @@ function queueAndDone(date) {
 }
 
 // Emails awaiting human confirmation, grouped one entry per source email.
+// Without a date: today's and every later day's orders (S64c — a truck for tomorrow from a new
+// sender is confirmed the same way, before its day).
+const openDayOrders = date => date ? listOrders(date) : [todayString(), ...futureDays()].flatMap(d => listOrders(d));
+
 function pendingConfirmations(date) {
   const groups = new Map();
-  for (const o of listOrders(date)) {
+  for (const o of openDayOrders(date)) {
     if (o.state !== 'needs_human') continue;
     const key = o.email?.messageId || `no-msg:${o.id}`;
     if (!groups.has(key)) {
@@ -573,7 +614,7 @@ function rejectOrder(id, detail) {
 
 // Applies an action to every pending order belonging to one source email.
 function applyToMessage(messageId, fn, date) {
-  const ids = listOrders(date)
+  const ids = openDayOrders(date)
     .filter(o => o.state === 'needs_human' && (o.email?.messageId || '') === messageId)
     .map(o => o.id);
   ids.forEach(fn);
@@ -583,7 +624,7 @@ function applyToMessage(messageId, fn, date) {
 // Same, for every pending order from a sender address.
 function applyToSender(sender, fn, date) {
   const s = String(sender || '').toLowerCase();
-  const ids = listOrders(date)
+  const ids = openDayOrders(date)
     .filter(o => o.state === 'needs_human' && String(o.email?.from || '').toLowerCase().includes(s))
     .map(o => o.id);
   ids.forEach(fn);
@@ -637,4 +678,5 @@ module.exports = {
   pendingConfirmations, approveOrder, rejectOrder, applyToMessage, applyToSender,
   nextReadyNonBulk, updateOrderFields, setUnloading, changePlate, plateAmendResult, markWeightAmend, weightAmendResult, prkNumbersFiled, supersedeDraft, setOurDraftStatus, setLoadsFrom, pendingReleaseKg, setDispatchSent, setPrkPdfFetched,
   markFailure, requeue, AUTO_RETRY_LIMIT, dateOf, daysAgo, setPrinted, isFileable, missingForPrk, setLoadedWeight,
+  futureDays, listFuture, workDays, isFuture, handedOnDraft,
 };

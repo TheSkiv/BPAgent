@@ -67,8 +67,31 @@ function hsCodeFor(cargo, codes) {
 // / "sav.,Marijampolės apskr.,Lietuva") — a following line is joined when it starts in lower case or
 // the line before ends with a comma, and holds no "Label:" of its own.
 function deliveryFromText(text) {
+  return deliveryDetails(text).place;
+}
+
+// The unloading place and its phone (owner, 2026-11-27: "a phone number if one is present for the
+// unloading place in the email … make sure the phone number is for unloading place and not just
+// one from the sender's signature"). A phone is taken only from the delivery block itself:
+//   - inside the address ("…, tel. +370 …"),
+//   - a contact line directly under the address, no empty line between ("Kontaktas: Vilmantas
+//     Vinickas +37069881182" — Autovesta's CMR instructions, 2026-07-14),
+//   - the "Pristatymo_kontaktas" column of Agrochema's order table (2026-07-10) — never its
+//     "Vadybininko_Tel" (the manager) nor the "info" line (the driver).
+// A signature, the driver's line or any other phone in the email is never read. { place, phone }.
+const CONTACT_LINE = /^(?:kontakt\p{L}*(?:\s+asmuo)?|tel(?:efonas)?|mob(?:ilus)?|phone|contact(?:\s+person)?)(?!\p{L})/iu;
+const TEL_IN = /[,;\s]*\b(?:tel(?:efonas|\.)?|mob(?:\.|ilus)?|phone|kontakt\w*)\s*[.:]?\s*(\+?\d[\d ()-]{6,}\d)/i;
+function phoneOf(s) {
+  const m = String(s || '').replace(/<tel:[^>]*>/gi, '').match(/(\+?\(?\d[\d ()-]{6,}\d)/);
+  if (!m) return '';
+  let p = m[1].replace(/[\s()-]/g, '');
+  if (p.replace(/\D/g, '').length < 8) return '';
+  if (/^370\d{8}$/.test(p)) p = '+' + p;
+  return p;
+}
+function deliveryDetails(text) {
   const lines = String(text || '').split(/\r?\n/).map(s => s.replace(/\s+/g, ' ').trim());
-  const LABEL = /^(?:I[sš](?:si)?krovimo (?:vieta|adresas)|Pristatymo (?:vieta|adresas)|Pristatyti)\s*[:\-]\s*(.*)$/i;
+  const LABEL = /^(?:Gav[eė]jas\s*\/\s*)?(?:I[sš](?:si)?krovimo (?:vieta|adresas)|Pristatymo (?:vieta|adresas)|Pristatyti)\s*[:\-]\s*(.*)$/i;
   const isLabel = l => /^[\p{L} .]{3,40}:/u.test(l);
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(LABEL);
@@ -76,10 +99,56 @@ function deliveryFromText(text) {
     let j = i, value = m[1];
     if (!value) { while (++j < lines.length && !lines[j]); value = j < lines.length && !isLabel(lines[j]) ? lines[j] : ''; }
     if (!value) continue;
-    while (j + 1 < lines.length && lines[j + 1] && !isLabel(lines[j + 1]) && (/^\p{Ll}/u.test(lines[j + 1]) || /,$/.test(value))) value += (/,$/.test(value) ? ' ' : ' ') + lines[++j];
-    return value.replace(/[,\s]+$/, '').replace(/,(?=\S)/g, ', ').trim();
+    while (j + 1 < lines.length && lines[j + 1] && !isLabel(lines[j + 1]) && (/^\p{Ll}/u.test(lines[j + 1]) || /,$/.test(value))) value += ' ' + lines[++j];
+    let phone = '';
+    const tel = value.match(TEL_IN);
+    if (tel) { phone = phoneOf(tel[1]); value = value.replace(tel[0], ''); }
+    // Contact lines right under the address (no empty line between); anything else ends the block.
+    for (let k = j + 1; !phone && k < lines.length && k <= j + 3 && lines[k]; k++) {
+      if (CONTACT_LINE.test(lines[k]) || /^\+?\d[\d ()-]{6,}\d$/.test(lines[k])) phone = phoneOf(lines[k]);
+      else break;
+    }
+    return { place: value.replace(/<tel:[^>]*>/gi, '').replace(/[,\s]+$/, '').replace(/,(?=\S)/g, ', ').trim(), phone };
   }
-  return '';
+  // Agrochema's table: the column names one per line, then the values one per line, same order.
+  const h = lines.findIndex(l => /^Pristatymo[_ ]adresas$/i.test(l));
+  if (h >= 0) {
+    let a = h; while (a > 0 && lines[a - 1]) a--;
+    let b = h; while (b + 1 < lines.length && /^[\p{L}]+_[\p{L}_]+$/u.test(lines[b + 1])) b++;
+    const headers = lines.slice(a, b + 1);
+    const values = lines.slice(b + 1, b + 1 + headers.length);
+    if (values.length === headers.length && values.every(Boolean)) {
+      const col = re => values[headers.findIndex(x => re.test(x))] || '';
+      const place = col(/^Pristatymo[_ ]adresas$/i).replace(/,(?=\S)/g, ', ').trim();
+      if (place) return { place, phone: phoneOf(col(/^Pristatymo[_ ]kontaktas$/i)) };
+    }
+  }
+  return { place: '', phone: '' };
+}
+
+// Box 3's country (owner, 2026-11-27: "we should add the country to it"). A country the address
+// already names is kept; otherwise the receiver country set for the company on the Lots page,
+// else the one in the consignee's address, else Lietuva.
+const COUNTRY = /(?:^|[\s,])(Lietuva|Lithuania|Latvija|Latvia|Estija|Estonia|Lenkija|Poland|Polska|Vokietija|Germany|Deutschland|Ukraina|Ukraine|Baltarusija|Belarus|Suomija|Finland|[ŠS]vedija|Sweden|Prancūzija|France|Nyderlandai|Netherlands|Danija|Denmark)(?=$|[\s,.;)])/i;
+const countryIn = s => (String(s || '').match(COUNTRY) || [])[1] || '';
+function countryFor(company, consignee) {
+  return owners.receiverCountryFor(company) || (consignee || []).map(countryIn).find(Boolean) || 'Lietuva';
+}
+
+// The country and phone written into box 3's rows: the country on the Šalis/Country row when it
+// is free (Avilda: "Marijampolė, Gamyklų g. 5" / "Lietuva"), else after the last address row; the
+// phone on the third row ("Tel. +370…"), else after what is there. Neither is added twice.
+function finishDelivery(d, { country, phone }) {
+  const rows = [d.place, d.address, d.extra].map(s => String(s || '').trim());
+  if (country && rows.some(Boolean) && !rows.some(countryIn)) {
+    if (!rows[1]) rows[1] = country;
+    else { const k = rows[2] ? 2 : 1; rows[k] = `${rows[k].replace(/[,\s]+$/, '')}, ${country}`; }
+  }
+  const digits = s => s.replace(/\D/g, '');
+  if (phone && !rows.some(r => digits(r).includes(digits(phone).slice(-8)))) {
+    rows[2] = rows[2] ? `${rows[2].replace(/[,\s]+$/, '')}, tel. ${phone}` : `Tel. ${phone}`;
+  }
+  return { place: rows[0], address: rows[1], extra: rows[2] };
 }
 
 // Everything a CMR for this order needs, pre-filled. releaseId picks one release when the order
@@ -89,7 +158,15 @@ async function draftFor(order, { releaseId, date, extraText = '' } = {}) {
   const fileDate = date || todayString();
   const company = senderCompanies.deriveCompany(order.email?.from || '');
   const { own, releases } = await releaseStamp.releasesFor(order).catch(() => ({ own: false, releases: [] }));
-  const release = releases.find(r => r.id === releaseId) || (releases.length === 1 ? releases[0] : releases.find(r => r.remainingKg > 0) || releases[0] || null);
+  // The release the order was filed on comes first when the operator has not picked one.
+  const filedOn = order.loadsFrom?.releaseNo && releases.find(r => r.id === String(order.loadsFrom.releaseNo));
+  let release = releases.find(r => r.id === releaseId) || filedOn || (releases.length === 1 ? releases[0] : releases.find(r => r.remainingKg > 0) || releases[0] || null);
+  // A truck that finishes one release and starts the next (owner, 2026-11-27, UHB Agro's DAP:
+  // GZA184//ID436 took the last 3 200 kg of 291568 and 24 080 kg of 296792): one CMR, the weight
+  // per release, each marked with its release number. Proposed when the release has less left
+  // than the truck and another of the order's releases holds the rest; the operator can change it.
+  const split = splitFor(order, release, releases);
+  if (split.switchTo) release = split.switchTo;
 
   // Saved parties: this release's, else the company's (own cargo / no release), else the
   // nearest: the same seller's sender, the same buyer's last release.
@@ -102,14 +179,16 @@ async function draftFor(order, { releaseId, date, extraText = '' } = {}) {
   // S55 (owner, 2026-11-12): where THIS truck unloads, read from its email or važtaraštis, comes
   // first — for every truck, not only own cargo; what was saved for the release / company is the
   // fallback when the documents name no place.
-  const textDelivery = order.unloading || deliveryFromText(`${order.email?.subject || ''}\n${extraText}`);
+  const found = deliveryDetails(`${order.email?.subject || ''}\n${extraText}`);
+  const textDelivery = order.unloading || found.place;
   // A place that is only a street address ("Taikos pr. 108B, LT-51165 Kaunas") on a release's
   // truck is the buyer's own: the office writes the buyer on the first row and the address under
   // it (its Rotogran CMRs, 2026-11-10). A farm's name and address is split over the rows as is.
   const bareAddress = release && textDelivery && /\d/.test(textDelivery.split(',')[0]) && consignee[0];
-  const delivery = bareAddress ? { place: consignee[0], address: textDelivery, extra: '' }
+  const delivery = finishDelivery(bareAddress ? { place: consignee[0], address: textDelivery, extra: '' }
     : splitDelivery(textDelivery ? { place: textDelivery, address: '', extra: '' }
-      : saved.delivery || sameBuyer?.[1].delivery || { place: '', address: '', extra: '' });
+      : saved.delivery || sameBuyer?.[1].delivery || { place: '', address: '', extra: '' }),
+  { country: countryFor(company, consignee), phone: found.phone });
 
   const bagKg = require('../../KIPIS_skills/PRK/navigateToCargo').getBagKg(order.cargo);
   const net = Number(order.weight) || 0;
@@ -121,12 +200,22 @@ async function draftFor(order, { releaseId, date, extraText = '' } = {}) {
   // operator last printed for this cargo is reused (goodsNames), else it is built from the name.
   // The remembered line carries the bag size it was printed with; this truck's own goes in
   // (none for bulk), so a 500 kg load never prints "600 kg BB".
-  const remembered = (c.goodsNames || {})[name];
+  // A bulk CMR's line is "Bulk (birios trąšos) - <product>": only the product part is the name
+  // (one remembered with the prefix printed it twice — DAP, 2026-11-27).
+  const remembered = (c.goodsNames || {})[name] && stripBulk(c.goodsNames[name]);
   const product = remembered ? withBag(remembered, order.bulk ? 0 : bagKg) : goodsName(name, order.bulk ? 0 : bagKg);
   const kind = /\bNPK\b/i.test(product) ? 'NPK TRĄŠOS' : 'TRĄŠOS';
   // Bulk as the office's CMRs have it (Rotogran, 2026-11-10): the release number as the mark
   // under box 6, then "Bulk (birios trąšos) - <product>"; no net line (gross is the weighed load).
-  const mark = release && /^\d[\d-]{3,}$/.test(release.id) ? release.id : '';
+  // With a split the marks are the weights' release numbers (box 6, beside each weight).
+  const mark = !split.parts.length && release && /^\d[\d-]{3,}$/.test(release.id) ? release.id : '';
+  const ratio = net && gross ? gross / net : 1;
+  const weights = split.parts.map(p => ({ release: p.id, kg: String(Math.round(p.netKg * ratio)) }));
+  if (weights.length) weights[weights.length - 1].kg = String(gross - weights.slice(0, -1).reduce((s, w) => s + Number(w.kg), 0));
+  // Box 5 as Avilda writes it: "Release 291568 / 296792".
+  const texts = split.parts.map(p => (releases.find(r => r.id === p.id) || {}).text || `Release ${p.id}`);
+  const documents = !split.parts.length ? (release ? release.text : '')
+    : texts.every(t => /^Release \S+$/.test(t)) ? `Release ${split.parts.map(p => p.id).join(' / ')}` : texts.join(' / ');
   const goods = order.bulk
     ? [mark, `Bulk (birios trąšos) - ${product}`]
     : [`${bags ? `${bags} big bags ` : ''}${kind}`, product, net ? `Netto ${net} kg` : ''];
@@ -140,20 +229,54 @@ async function draftFor(order, { releaseId, date, extraText = '' } = {}) {
   return {
     orderId: order.id, plate: order.plate, key, own, company, terminal,
     releases: releases.map(r => ({ id: r.id, text: r.text, vessel: r.vessel, remainingKg: r.remainingKg })),
-    releaseId: release ? release.id : null,
+    releaseId: release ? release.id : null, splitNote: split.note || '',
     cmr: {
       number: nextNumber(c.settings.prefix || 'B'),
       sender: four(sender).map(tidy), consignee: four(consignee).map(tidy), carrier: four(saved.carrier).map(tidy),
       delivery: { place: tidy(delivery.place), address: tidy(delivery.address), extra: tidy(delivery.extra) },
-      loading: { place: loading.place, address: loading.address, date: todayString() },
-      reservations: c.settings.reservations, documents: release ? release.text : '',
+      // A truck of a later day (S64c) loads on its own day; an earlier day's truck loads today.
+      loading: { place: loading.place, address: loading.address, date: fileDate > todayString() ? fileDate : todayString() },
+      reservations: c.settings.reservations, documents,
       goods: goods.filter(Boolean).map((text, i) => ({ text, indent: i > 0 })),
-      statNo: hsCodeFor(order.cargo, c.hsCodes || {}), grossKg: gross ? String(gross) : '',
+      statNo: hsCodeFor(order.cargo, c.hsCodes || {}), grossKg: gross ? String(gross) : '', weights,
       instructions: (order.bulk && c.settings.instructionsBulk) || c.settings.instructions,
       special: shipmentFromText(extraText, order.plate),
       establishedIn: c.settings.establishedIn, date: todayString(),
       driver, plates: String(order.plate || '').replace(/\/+/g, '/'),
     },
+  };
+}
+
+// What a release had left before this truck, kg net. Helm: from our own ledger (quantity − every
+// line on the release, this truck's own lines given back), which counts today's trucks; the
+// stock server's figure lags until the office books them. Otherwise the release list's figure.
+function leftBefore(release, orderId) {
+  try {
+    const helmStock = require('./helmStock');
+    const l = helmStock.load();
+    const bal = l && helmStock.releaseBalances(l).find(r => r.release === String(release.id));
+    if (bal && bal.quantityKg > 0) {
+      let mine = 0;
+      for (const b of l.blocks) for (const x of b.lines) if (x.orderId === orderId && String(x.contract ?? '').trim() === String(release.id)) mine += Number(x.netto) || 0;
+      return bal.leftNetto + mine;
+    }
+  } catch { /* no ledger */ }
+  return Number(release.remainingKg) || 0;
+}
+
+// { parts: [{ id, netKg }] (empty = one release), switchTo, note } — see draftFor.
+function splitFor(order, release, releases) {
+  const net = Number(order.loadedKg || order.weight) || 0;
+  if (!release || !net || releases.length < 2) return { parts: [] };
+  const left = Math.max(0, Math.round(leftBefore(release, order.id)));
+  if (left >= net) return { parts: [] };
+  const next = releases.filter(r => r.id !== release.id && Number(r.remainingKg) >= net - left)
+    .sort((a, b) => b.remainingKg - a.remainingKg)[0];
+  if (!next) return { parts: [], note: `Release ${release.id} has ${left} kg left, less than this truck's ${net} kg, and no other release of this order holds the rest` };
+  if (!left) return { parts: [], switchTo: next, note: `Release ${release.id} is used up — this truck is on ${next.id}` };
+  return {
+    parts: [{ id: release.id, netKg: left }, { id: next.id, netKg: net - left }],
+    note: `Release ${release.id} had ${left} kg left: this truck finishes it and takes ${net - left} kg of ${next.id}`,
   };
 }
 
@@ -165,7 +288,9 @@ function splitDelivery(d) {
   const place = String(d.place || '').trim();
   if (d.address || d.extra || !place.includes(',')) return d;
   const parts = place.split(/\s*,\s*/).filter(Boolean);
-  if (parts.length < 2) return d;
+  // Two parts stay on the place row, the country under them (owner's Avilda CMR DJ2711-1,
+  // 2026-11-27: "Marijampolė, Gamyklų g. 5" / "Lietuva").
+  if (parts.length < 3) return d;
   return { place: parts[0], address: parts[1], extra: parts.slice(2).join(', ') };
 }
 
@@ -195,6 +320,9 @@ function tidy(s) {
     .trim();
 }
 
+const BULK_PREFIX = /^\s*Bulk\s*\(birios trąšos\)\s*-\s*/i;
+const stripBulk = s => { let t = String(s || ''); while (BULK_PREFIX.test(t)) t = t.replace(BULK_PREFIX, ''); return t.trim(); };
+
 function releaseBuyer(release) {
   return (release && release.buyer) || '';
 }
@@ -214,8 +342,10 @@ async function issue({ order, key, releaseId, terminal, cmr, remember = true }) 
     if (seller && cmr.sender.some(Boolean)) c.sellers[seller] = { ...(c.sellers[seller] || {}), sender: cmr.sender };
     const name = dispatchEmail.cargoName(order.cargo);
     if (name && cmr.statNo) c.hsCodes = { ...(c.hsCodes || {}), [name]: cmr.statNo };
-    // The product line (2nd goods line) as the operator printed it, for this cargo's next CMR.
-    const productLine = (cmr.goods[1] && cmr.goods[1].text || '').trim();
+    // The product line as the operator printed it, for this cargo's next CMR: the 2nd goods line,
+    // or for bulk the product part of the "Bulk (birios trąšos) - …" line.
+    const bulkLine = order.bulk && cmr.goods.map(g => String(g.text || '')).find(t => BULK_PREFIX.test(t));
+    const productLine = (bulkLine ? stripBulk(bulkLine) : (cmr.goods[1] && cmr.goods[1].text || '')).trim();
     if (name && productLine && !/^netto\b/i.test(productLine)) c.goodsNames = { ...(c.goodsNames || {}), [name]: productLine };
     saveConfig(c);
   }
@@ -247,4 +377,4 @@ async function printPack(parts) {
   return Buffer.from(await out.save());
 }
 
-module.exports = { draftFor, issue, reprint, register, forOrder, copiesOf, printPack, deliveryFromText, shipmentFromText, hsCodeFor, goodsName, splitDelivery, withBag, tidy };
+module.exports = { draftFor, issue, reprint, register, forOrder, copiesOf, printPack, deliveryFromText, deliveryDetails, finishDelivery, countryFor, shipmentFromText, hsCodeFor, goodsName, splitDelivery, withBag, tidy };

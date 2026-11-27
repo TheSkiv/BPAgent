@@ -15,6 +15,11 @@ release's seller and vessel(s); no release and the company loads its own cargo
 (`config/owners.json`, e.g. Agrokoncernas) → its own confirmed lots' vessels. Anything else
 stops and is set on the **Lots & owners** page (`/lots.html`). Lot owners: `config/lots.json`.
 
+**Checked before KIPIS is opened** (`prepareFiling`, S71): the Excel row (found, one only, has
+cargo and weight — the filing types the row, not the order record), the derived weights, the
+one-truck cap (`MAX_TRUCK_KG`) and the order source above. Any of these stops the filing with no
+KIPIS step taken; only the lot choice and later need KIPIS.
+
 ## Steps
 
 | # | Page | Action | Selector | Value | Notes |
@@ -40,14 +45,14 @@ stops and is set on the **Lots & owners** page (`/lots.html`). Lot owners: `conf
 | 17a | PRK form | select | `[id$=":prkr_info:gavejas:subjf-valst"]` | company's *Receiver country* | only when empty and the company has the setting (Agrokoncernas → Lietuva); KIPIS will not open the Kroviniai tab without it ("Valstybė: Reikšmė privaloma"). Receiver code/name/address stay empty |
 | 18 | PRK form | check | label `krovos darbų aktą tvirtinti automatiškai` | ✓ | |
 | 19 | PRK form | check | label `generuoti važtaraštį automatiškai` | ✓ | |
-| 20 | PRK form | click | role button `pridėti` (first) | — | per plate: add transport |
+| 20 | PRK form | click | `input[type=submit][value="Pridėti"][name*=":prkr_info:transportas:"]` | — | per plate: add transport — the transport section's own button (S71) |
 | 21 | Transport | fill | role textbox `markė` | `" "` | |
 | 22 | Transport | fill | role textbox `numeris` | plate, single slash (`KPB950/GV865`) | the orders write `//`; KIPIS and people search with one slash (2026-11-10) |
 | 23 | Transport | click | role button `saugoti` | — | saves the transport row |
 | 24 | PRK form | click | `a[onclick*="prkr_kroviniai"]` | — | Kroviniai tab |
 | 25 | Kroviniai tab | fill | row input 0 (`name*="prkr_kroviniai"`, `:0:`) | weight + bags | Svoris bruto |
 | 26 | Kroviniai tab | fill | row input 2 | bags | Vietų skaičius — bagged only; BULK leaves it empty (owner, 2026-11-12) |
-| 27 | — | **AI check** | `checkPrk.js` | — | verify against source data — bagged only; BULK saves on the field read-back (owner, 2026-11-12, S52) |
+| 27 | — | **field read-back** | `readBackIssues` (`checkPrk.js`) | — | every value typed is read back from the form and compared exactly; any mismatch → not saved (Rule 3). No AI check (bulk since S52; bagged since S71, owner 2026-11-27) |
 | 28 | PRK form | click | `input[type=submit][value="Saugoti"]:visible` (last) | — | **STOP HERE** |
 | 29 | PRK form | wait/read | text `Prašymas krovai: <nnnnnn-nnnnnn-PRK>, Ruošiamas, …` | — | proof of save + PRK number (`confirmSaved`); missing or not Ruošiamas → order failed |
 | 30 | PRK draft | click | the lot link (*Siuntos numeris*, `a` with text e.g. `260924-001330-L`) | — | **bagged only** — opens the cargo line, "KIPIS - Krovinys", same window |
@@ -93,9 +98,10 @@ The results table groups rows by shipment via **rowspan**:
 
 ```
 bagKg       = bag size from the order's cargo text — "(500)", "(600)", "po 600 kg";
-              600 when none is written (500 kg is rare but real)
-bags        = round(orderWeight / bagKg)
-grossWeight = orderWeight + bags
+              none written: urea (Karbamidas) 500, anything else 600   (getBagKg)
+bags        = bagged: round(orderWeight / bagKg)        BULK: 0, Vietų skaičius left empty
+grossWeight = the operator's Gross Weight when entered on the dashboard, as written;
+              else bagged: orderWeight + bags (1 kg per bag)   BULK: orderWeight
 ```
 
 ## Correcting the plates on a saved draft (`setTransportPlates`) — S59, 2026-11-13
@@ -201,13 +207,13 @@ reach the list via direct URL either).
 - **Validated against a live draft**: `260720-005851-PRK` (Ruošiamas, plate `KPN123/KP123`)
   was correctly found and correctly blocked by Rule 7 (`no matching PortSystem order today` —
   it was hand-made, not machine-filed).
-- **Known gap**: matching is plate-only. A machine-filed PRK that saved before its transport
-  row was added would have no plate and could never match an order, so the sweep could never
-  clean it up. Once PRK numbers are recorded at save time (Phase 2 — capture the generated PRK
-  document), match on document number too.
+- **Matching is by PRK number** (closed 2026-11, A4): the number is read from the saved header
+  (`confirmSaved`) and recorded on the order, so Rule 7.2 ("PortSystem created it") is checked on
+  the number, not the plate.
 
-Only proceed when all five Rule 7 conditions hold, and only after a human has approved the
-proposed deletion list.
+Only proceed when all five Rule 7 conditions hold. The daily run, *Run cleanup now*, the
+finished-trucks button, the KIPIS sync's sweep and `POST /prk/delete` are approved in advance by
+the operator (Rule 7.4) — no separate approval of the list.
 
 ## Instructions (step 17)
 

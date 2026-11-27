@@ -14,8 +14,15 @@ function loadCache(date) {
   try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return {}; }
 }
 
+// The plate's entry is the newest email; an earlier one it replaces (the original order, when a
+// reply in its thread arrives — KCR198//NL033, 2026-11-19) is kept under "<plate>#<messageId>",
+// so findByMessageId still finds each order's own email and nothing about the order is lost.
 function saveEmailData(plate, data) {
   const cache = loadCache();
+  const prev = cache[plate];
+  if (prev && prev.messageId && String(prev.messageId) !== String(data?.messageId)) {
+    cache[`${plate}#${prev.messageId}`] = prev;
+  }
   cache[plate] = data;
   writeJson(cachePath(), cache);
 }

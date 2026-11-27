@@ -10,7 +10,7 @@
 <body>
   <header class="topbar">
     <div class="brand">Truck desk <small>BPA · PortSystem</small></div>
-    <nav><a href="/" class="on">Trucks</a><a href="/lots.html" data-i18n="nav.lots">Lots &amp; owners</a><a href="/cmr.html" data-i18n="nav.cmr">CMR register</a><a href="/log.html" data-i18n="nav.log">Truck log</a></nav>
+    <nav><a href="/" class="on">Trucks</a><a href="/lots.html" data-i18n="nav.lots">Lots &amp; owners</a><a href="/stock.html">HELM stock</a><a href="/cmr.html" data-i18n="nav.cmr">CMR register</a><a href="/log.html" data-i18n="nav.log">Truck log</a></nav>
     <label class="search" aria-label="Find a truck">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="5.5" stroke="currentColor" stroke-width="1.6"/><path d="M11 11l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
       <input id="search" type="search" placeholder="Find a truck — plate, company, cargo, PRK" autocomplete="off" />
@@ -115,6 +115,7 @@
       </div>
       <div><label for="cmrDocuments">5 Documents attached (release)</label><input id="cmrDocuments" /></div>
       <div><label for="cmrGoods">6–9 Goods (one line each)</label><textarea id="cmrGoods" rows="3"></textarea></div>
+      <div id="cmrWeightsWrap"><label for="cmrWeights">6 + 11 Weight per release, when the truck finishes one release and starts the next (release and kg, one per line; empty = one release)</label><textarea id="cmrWeights" rows="2" placeholder="291568 3200&#10;296792 24080"></textarea></div>
       <div class="grid3">
         <div><label for="cmrStatNo">10 Statistical number</label><input id="cmrStatNo" /></div>
         <div><label for="cmrGross">11 Gross weight, kg</label><input id="cmrGross" inputmode="numeric" /></div>
@@ -181,6 +182,10 @@
     // group: needs (yours) · failed (yours, red) · system (it is on it) · waiting · done · cancelled
     function stageOf(o) {
       const prk = o.docs?.PRK?.number;
+      // From yesterday, without a PRK (owner, 2026-11-20): nothing moves until it calls — then
+      // To today files it through today's intake. With a PRK, its own stage and buttons below.
+      if (o.leftover && !prk && !['done', 'cancelled', 'filing'].includes(o.state) && !o.fromKipis)
+        return { group: 'waiting', route: o.bulk ? BULK : BAGGED, stop: 0, label: t('Did not come yesterday'), reason: t('When it calls, take it to today — it gets its PRK the usual way.'), actions: ['today'] };
       if (o.state === 'cancelled') return { group: 'cancelled', route: o.bulk ? BULK : BAGGED, stop: -1, label: t('Cancelled') };
       // A PRK a person made in KIPIS for a truck PortSystem did not have.
       if (o.fromKipis) {
@@ -207,7 +212,10 @@
         case 'filing':    return { group: 'system', route: BAGGED, stop: 1, label: t('Filing in KIPIS now…') };
         case 'failed':    return { group: 'failed', route: BAGGED, stop: prk ? 1 : 0, label: (o.lastFailure?.kind === 'transient' && o.lastFailure.autoRetries < 2 && !prk) ? t('Not filed — will be tried again automatically') : t('Not filed'), reason: t(o.note || ''), actions: ['retry'] };
         case 'drafted':   return prk
-          ? { group: 'needs', route: BAGGED, stop: 1, label: t('Check the draft in KIPIS and press Pateikti'), reason: /packaging not set/.test(o.note || '') ? t('Set Pakuotės rūšis to "43, Krepšys" by hand first — it could not be set automatically.') : '' }
+          ? { group: 'needs', route: BAGGED, stop: 1, label: t('Check the draft in KIPIS and press Pateikti'), reason: /packaging not set/.test(o.note || '') ? t('Set Pakuotės rūšis to "43, Krepšys" by hand first — it could not be set automatically.') : '',
+              // From yesterday with an unsubmitted draft (owner, 2026-11-24, MEO429): take it to
+              // today first so it is logged as today's truck — it keeps the same draft.
+              actions: (o.leftover && /ruošiamas/i.test(o.docs?.PRK?.status || '')) ? ['today'] : undefined }
           : { group: 'needs', route: BAGGED, stop: 1, label: t('Form filled but not saved — save it in KIPIS') };
         case 'submitted': return !o.dispatchSent
           ? { group: 'needs', route: BAGGED, stop: 3, label: t('Send the dispatch email'), actions: ['email'] }
@@ -225,8 +233,16 @@
       { key: 'system',  label: t('System working'), groups: ['system'] },
       { key: 'waiting', label: t('Waiting'),        groups: ['waiting'] },
       { key: 'done',    label: t('Done'),           groups: ['done'] },
+      // Trucks whose email gives a later day (S64c, owner 2026-11-24): real orders of that day,
+      // every button working as for today's — filed, emailed, printed before their day.
+      { key: 'later',   label: t('Tomorrow'),       groups: ['needs', 'failed', 'system', 'waiting', 'done', 'cancelled'], later: true },
+      // Yesterday's unfinished trucks (owner, 2026-11-20): kept apart from today's, buttons working.
+      { key: 'yesterday', label: t('From yesterday'), groups: ['needs', 'failed', 'system', 'waiting', 'done', 'cancelled'], leftover: true },
       { key: 'all',     label: t('All'),            groups: ['needs', 'failed', 'system', 'waiting', 'done', 'cancelled'] },
     ];
+    // Which trucks a tab lists: From yesterday only yesterday's leftovers, All everything, the
+    // others today's trucks only.
+    const inTab = (tab, o) => tab.groups.includes(o.stage.group) && (tab.key === 'all' || (!!tab.leftover === !!o.leftover && !!tab.later === !!o.later));
     // Bagged / bulk split (owner, 2026-11-12): the list gets hard to read past 7–10 trucks, so the
     // desk shows one kind at a time; All keeps the old mixed view. The choice is remembered.
     const KINDS = [
@@ -239,6 +255,7 @@
     let activeTab = null;        // chosen on first load: Needs you when anything is there
     let orders = [];             // every order today (open + closed), with its stage
     let pending = [];            // emails waiting for the sender's confirmation
+    let held = [];               // trucks waiting for the day their email gives (/gmail/last)
 
     function routeHtml(st) {
       return `<div class="route" aria-label="${esc(t(st.route[Math.max(st.stop, 0)] || ''))}">${st.route.map((name, i) =>
@@ -258,7 +275,8 @@
           b.push(pb('transport', t('Važtaraštis / CMR'), t('1 copy in the file; set more in the print dialog.')));
           b.push(pb('prk', 'PRK', t('1 copy, for our archive.')));
         }
-        if (a === 'file')  b.push(`<button class="btn small" data-act="file" data-plate="${esc(o.plate)}">${t('File now')}</button>`);
+        if (a === 'today') b.push(`<button class="btn go small" data-act="today" data-id="${esc(o.id)}" title="${esc(t('It called: file it as a truck of today'))}">${t('To today')}</button>`);
+        if (a === 'file')  b.push(`<button class="btn small" data-act="file" data-id="${esc(o.id)}" data-plate="${esc(o.plate)}">${t('File now')}</button>`);
         if (a === 'retry') b.push(`<button class="btn primary small" data-act="retry" data-id="${esc(o.id)}" data-plate="${esc(o.plate)}">${t('Try again')}</button>`);
         if (a === 'open')  b.push(`<button class="btn small" data-act="open" data-id="${esc(o.id)}">${t('Fix order')}</button>`);
       }
@@ -282,7 +300,7 @@
       return `<article class="truck ${cls}">
         <div>
           <div class="plate" data-act="open" data-id="${esc(o.id)}" title="${t('Open the order and its email')}">${esc(o.plate)}</div>
-          <div class="who">${company}${o.carried ? ` · <span class="warn">${t('from yesterday')}</span>` : ''}</div>
+          <div class="who">${company}${o.carried ? ` · <span class="warn" title="${esc(o.forToday || '')}">${t('from yesterday')}</span>` : ''}${o.later ? ` · <span class="warn">${esc(dayLabel(o.forDay))}</span>` : ''}</div>
         </div>
         <div>
           <div class="what">${chips}${esc(o.cargo || t('Cargo not known'))}${o.weight ? ` · ${Number(o.weight).toLocaleString('lt-LT')} kg` : ''}</div>
@@ -299,6 +317,36 @@
       </article>`;
     }
 
+    // "for tomorrow, 25.11" / "for 27.11"
+    function dayLabel(date) {
+      if (!date) return '';
+      const day = `${date.slice(8)}.${date.slice(5, 7)}`;
+      const tomorrow = (() => { const d = new Date(); d.setDate(d.getDate() + 1); return d.toLocaleDateString('sv-SE'); })();
+      return date === tomorrow ? t('for tomorrow, {day}', { day }) : t('for {day}', { day });
+    }
+
+    // A truck still on the old waiting list (before S64c): not an order yet — only To today.
+    function heldHtml(h) {
+      const day = `${h.date.slice(8)}.${h.date.slice(5, 7)}`;
+      const tomorrow = (() => { const d = new Date(); d.setDate(d.getDate() + 1); return d.toLocaleDateString('sv-SE'); })();
+      const company = h.company ? esc(h.company) : esc((h.sender.match(/<([^>]+)>/) || [, h.sender])[1]);
+      return `<article class="truck waiting">
+        <div>
+          <div class="plate" style="cursor:default">${esc(h.plate)}</div>
+          <div class="who">${company}${h.driver ? ` · ${esc(h.driver)}` : ''}</div>
+        </div>
+        <div>
+          <div class="what">${h.bulk ? '<span class="chip bulk">BULK</span>' : ''}${esc(h.cargo || t('Cargo not known'))}${h.weight ? ` · ${Number(h.weight).toLocaleString('lt-LT')} kg` : ''}</div>
+          <div class="what sub">${esc(h.subject || '')}&nbsp;</div>
+        </div>
+        <div class="next">
+          <div class="label">${esc(h.date === tomorrow ? t('For tomorrow, {day}', { day }) : t('For {day}', { day }))}</div>
+          <div class="reason">${esc(t("Goes on that day's list by itself. To prepare its PRK now, take it to today."))}</div>
+          <div class="actions"><button class="btn small" data-held="${esc(h.plate)}">${esc(t('To today'))}</button></div>
+        </div>
+      </article>`;
+    }
+
     function matches(o, q) {
       if (!q) return true;
       const hay = [o.plate, o.company, o.sender, o.cargo, o.vessel, o.docs?.PRK?.number, o.id].join(' ').toLowerCase().replace(/[\s/]+/g, '');
@@ -310,7 +358,7 @@
       const found = orders.filter(o => matches(o, q));
       // A search looks through both kinds, whatever is chosen.
       const kind = KINDS.find(k => k.key === (q ? 'all' : activeKind));
-      const isNeeds = o => ['needs', 'failed'].includes(o.stage.group);
+      const isNeeds = o => ['needs', 'failed'].includes(o.stage.group) && !o.leftover && !o.later;
       $('kinds').innerHTML = KINDS.map(k => {
         const of = found.filter(k.test), kp = pending.filter(k.test);
         const needs = of.filter(isNeeds).length + kp.length;
@@ -319,7 +367,10 @@
       }).join('');
       const shown = found.filter(kind.test);
       const pendingShown = pending.filter(kind.test);
-      const count = t => shown.filter(o => t.groups.includes(o.stage.group)).length + (t.key === 'needs' || t.key === 'all' ? pendingShown.length : 0);
+      const heldShown = held.filter(h => matches(h, q) && kind.test(h));
+      const count = t => shown.filter(o => inTab(t, o) && !(t.key === 'later' && o.stage.group === 'cancelled')).length
+        + (t.key === 'later' ? heldShown.length : 0)
+        + (t.key === 'needs' || t.key === 'all' ? pendingShown.length : 0);
       if (!activeTab) activeTab = count(TABS[0]) ? 'needs' : 'all';
       $('tabs').innerHTML = TABS.map(t => `<button class="tab ${t.cls || ''}" role="tab" aria-selected="${t.key === activeTab}" data-tab="${t.key}"><b>${count(t)}</b>${t.label}</button>`).join('');
 
@@ -339,12 +390,21 @@
         </div>`).join('') : '';
 
       const order = { failed: 0, needs: 1, system: 2, waiting: 3, done: 4, cancelled: 5 };
-      const list = shown.filter(o => tab.groups.includes(o.stage.group))
+      if (activeTab === 'later') {
+        // Each later day's trucks together, nearest day first; then any truck still on the old waiting list.
+        const later = shown.filter(o => inTab(tab, o))
+          .sort((a, b) => (a.forDay || '').localeCompare(b.forDay || '') || order[a.stage.group] - order[b.stage.group] || (a.id < b.id ? -1 : 1));
+        $('trucks').innerHTML = (later.length || heldShown.length) ? later.map(truckHtml).join('') + heldShown.map(heldHtml).join('')
+          : `<div class="card empty"><strong>${t('No trucks for a later day.')}</strong>${t("A truck whose email gives tomorrow (or a later day) is listed here as that day's order — it is filed, emailed and printed as usual, and on its day it is on that day's list.")}</div>`;
+        return;
+      }
+      const list = shown.filter(o => inTab(tab, o))
         .sort((a, b) => order[a.stage.group] - order[b.stage.group] || (a.id < b.id ? -1 : 1));
       $('trucks').innerHTML = list.length ? list.map(truckHtml).join('')
         : (showConfirm && pendingShown.length) ? ''
         : `<div class="card empty">${q ? `<strong>${esc(t('No truck matches “{q}”.', { q }))}</strong>${t('Try the plate without slashes, or the company name.')}`
             : activeTab === 'needs' ? `<strong>${t('Nothing needs you right now.')}</strong>${t('New orders come in with Check mail and are filed automatically.')}`
+            : activeTab === 'yesterday' ? `<strong>${t('Nothing left from yesterday.')}</strong>${t("Yesterday's trucks that were not finished wait here for the day, in case they call.")}`
             : `<strong>${t('No trucks here.')}</strong>`}</div>`;
     }
 
@@ -369,10 +429,15 @@
       try {
         const data = await getJson('/pipeline');
         if (data.error) throw new Error(data.error);
-        const all = [...(data.queue || []), ...(data.done || [])].filter(o => o.state !== 'needs_human');
-        const seen = new Map();
-        all.filter(o => o.state !== 'cancelled').forEach(o => seen.set(o.plate, (seen.get(o.plate) || 0) + 1));
-        orders = all.map(o => ({ ...o, dup: seen.get(o.plate) > 1, stage: stageOf(o) }));
+        // Yesterday's leftovers come along, marked; an unconfirmed sender's truck too (its
+        // confirmation card was yesterday's) — To today asks for the confirmation again.
+        const all = [...(data.queue || []), ...(data.done || [])].filter(o => o.state !== 'needs_human')
+          .concat((data.yesterday || []).map(o => ({ ...o, leftover: true })))
+          .concat((data.later || []).filter(o => o.state !== 'needs_human').map(o => ({ ...o, later: true })));
+        // ×2 = more than one order for the plate on the same day (a later day counts apart).
+        const seen = new Map(), dayKey = o => `${o.later ? o.forDay : o.leftover ? 'y' : 't'}|${o.plate}`;
+        all.filter(o => o.state !== 'cancelled').forEach(o => seen.set(dayKey(o), (seen.get(dayKey(o)) || 0) + 1));
+        orders = all.map(o => ({ ...o, dup: seen.get(dayKey(o)) > 1, stage: stageOf(o) }));
         render();
         checkAlerts();
       } catch (err) {
@@ -394,7 +459,7 @@
     try { alertsOn = localStorage.getItem('alerts') === 'on'; } catch { /* off */ }
     function waitingNow() {
       const items = new Map();
-      for (const o of orders) if (['needs', 'failed'].includes(o.stage.group)) items.set(`${o.id}:${o.stage.label}`, `${o.plate}: ${o.stage.label}`);
+      for (const o of orders) if (['needs', 'failed'].includes(o.stage.group) && !o.leftover && !o.later) items.set(`${o.id}:${o.stage.label}`, `${o.plate}: ${o.stage.label}`);
       for (const p of pending) items.set(`confirm:${p.messageId}`, t('New sender to confirm: {sender}', { sender: p.sender }));
       if (kipisState && kipisState !== 'main') items.set('kipis', t('KIPIS is logged out — open it and enter the code'));
       return items;
@@ -442,6 +507,8 @@
 
     // ── Row actions ──────────────────────────────────────────────────────
     $('trucks').addEventListener('click', async e => {
+      const heldBtn = e.target.closest('[data-held]');
+      if (heldBtn) return takeHeldToday(heldBtn);
       const el = e.target.closest('[data-act], .unassigned');
       if (!el) return;
       if (el.classList.contains('unassigned')) return nameCompany(el.getAttribute('data-sender'));
@@ -452,6 +519,16 @@
       if (act === 'print') return printDocs(el.getAttribute('data-id'), el, el.getAttribute('data-part'));
       if (act === 'weight') return enterWeight(el.getAttribute('data-id'), el);
       if (act === 'retry') return retryTruck(order, el);
+      if (act === 'today') {
+        const plate = order ? order.plate : '';
+        if (!confirm(t("Take {plate} to today? It is filed as today's truck (today's list, PRK the usual way); yesterday's record closes.", { plate }))) return;
+        el.disabled = true;
+        const r = await postJson('/gmail/yesterday/today', { id: el.getAttribute('data-id') });
+        if (!r.ok) { toast('err', t(r.error || 'Error')); el.disabled = false; return; }
+        toast('ok', t("{plate} goes on today's list — checking mail now.", { plate }));
+        if (!$('recheckBtn').disabled) $('recheckBtn').click(); else loadPipeline();
+        return;
+      }
       if (act === 'cancel') {
         const plate = order ? order.plate : '';
         const draft = order?.docs?.PRK?.number;
@@ -463,7 +540,7 @@
         toast('ok', t('{plate} cancelled.', { plate }));
         return loadPipeline();
       }
-      if (act === 'file') return runPrk(el.getAttribute('data-plate'), el);
+      if (act === 'file') return runPrk(el.getAttribute('data-plate'), el, el.getAttribute('data-id'));
       if (act === 'done') {
         if (!confirm(t('Close {plate} by hand?', { plate: order ? order.plate : t('this truck') }))) return;
         el.disabled = true;
@@ -490,12 +567,12 @@
     }
 
     // ── Filing ───────────────────────────────────────────────────────────
-    async function runPrk(plate, btn) {
+    async function runPrk(plate, btn, id) {
       if (!plate) return toast('err', t('Type a truck plate first.'));
       if (btn) btn.disabled = true;
       toast('', t('Filing the PRK for {plate} — about a minute…', { plate }), true);
       try {
-        const d = await postJson('/run-prk', { value: plate });
+        const d = await postJson('/run-prk', id ? { id } : { value: plate });
         if (d.status !== 'ok') toast('err', `${plate}: ${t(d.message)}`);
         else if (d.existingPrk) toast('ok', t('{plate} already has a PRK in KIPIS ({prk}) — nothing filed.', { plate, prk: d.existingPrk }));
         else if (d.needsLotOwners) { toast('warn', t('{plate} not filed: {why}. Confirm the lot owners, then try again.', { plate, why: t(d.blocked) })); loadLots(); }
@@ -607,22 +684,22 @@
         }
         // S64: trucks waiting for the day their email gives, and order emails that were not read.
         const extra = [];
-        if ((r.waiting || []).length) extra.push(esc(t('Waiting for their day:')) + ' ' + r.waiting.map(w =>
-          `${esc(w.plate)} (${esc(w.date.slice(8) + '.' + w.date.slice(5, 7))}) <button class="btn small" data-held="${esc(w.plate)}">${esc(t('To today'))}</button>`).join(', '));
+        held = r.waiting || [];
+        render();
+        if (held.length) extra.push(esc(t('{n} truck(s) waiting for a later day — see the Tomorrow tab.', { n: held.length })));
         for (const u of r.unread || []) extra.push(`<span class="warn">${esc(t('Not read as an order — check the email "{subject}" ({plates})', { subject: u.subject, plates: u.plates.join(', ') }))}</span>`);
         if (extra.length) $('mailLine').innerHTML += '<br>' + extra.join('<br>');
       } catch { /* keep */ }
     }
-    $('mailLine').addEventListener('click', async e => {
-      const plate = e.target.getAttribute && e.target.getAttribute('data-held');
-      if (!plate) return;
-      e.target.disabled = true;
+    async function takeHeldToday(btn) {
+      const plate = btn.getAttribute('data-held');
+      btn.disabled = true;
       try {
         const r = await postJson('/gmail/held/today', { plate });
         toast(r.ok ? 'ok' : 'err', r.ok ? t("{plate} goes on today's list at the next mail check.", { plate }) : t(r.error || 'Error'));
       } catch (err) { toast('err', t('Network error: {msg}', { msg: err.message })); }
       loadMail();
-    });
+    }
     async function loadAutoFile() {
       try {
         const r = await getJson('/queue/auto');
@@ -882,7 +959,7 @@
           return;
         }
       }
-      return runPrk(o.plate, btn);
+      return runPrk(o.plate, btn, o.id);   // its own order (S64c: a later day's truck too)
     }
 
     // S9: the bulk truck's loaded weight → the PRK draft files by itself (Pateikti stays yours).
@@ -906,12 +983,24 @@
     // right number of copies, opens as its own PDF in a new tab (S42). The truck is done once
     // every part it needs is opened.
     async function printDocs(id, btn, part) {
+      // Several važtaraščiai: each in its own tab (owner, 2026-11-24), not merged into one file.
+      const n = part === 'transport' ? (orders.find(o => o.id === id)?.transportDocs || 0) : 0;
+      if (n > 1) return printEach(id, btn, n);
+      // No CMR and no važtaraštis yet (owner, 2026-11-27): the CMR window opens to make one; its
+      // Print counts as this step.
+      const known = orders.find(o => o.id === id);
+      if (part === 'transport' && known && !n) return openCmr(id, null, { forPrintStep: true });
       const tab = window.open('', '_blank');   // opened during the click, so it is not blocked
       if (btn) btn.disabled = true;
       toast('', part === 'prk' ? t('Fetching the PRK from KIPIS — a few seconds…') : t('Preparing the documents — the PRK may take a few seconds from KIPIS…'), true);
       try {
         const res = await fetch('/order/print-pack?id=' + encodeURIComponent(id) + (part ? '&part=' + part : ''));
-        if (!res.ok) { if (tab) tab.close(); toast('err', t(await res.text())); return; }
+        if (!res.ok) {
+          const msg = await res.text();
+          if (tab) tab.close();
+          if (part === 'transport' && /No CMR or važtaraštis/.test(msg)) { $('toast').classList.remove('show'); return openCmr(id, null, { forPrintStep: true }); }
+          toast('err', t(msg)); return;
+        }
         const note = decodeURIComponent(res.headers.get('X-Pack-Note') || '');
         const url = URL.createObjectURL(await res.blob());
         if (tab) tab.location = url; else window.open(url, '_blank');
@@ -923,6 +1012,33 @@
             : t('Printing: {pack}. Print the other document too.', { pack: note }));
         }
       } catch (err) { if (tab) tab.close(); toast('err', t('Network error: {msg}', { msg: err.message })); }
+      finally { if (btn) btn.disabled = false; loadPipeline(); }
+    }
+
+    // One tab per transport document. The tabs are opened during the click (a browser blocks tabs
+    // opened later); one it still blocks is reported — allow pop-ups for this page then.
+    async function printEach(id, btn, n) {
+      const tabs = Array.from({ length: n }, () => window.open('', '_blank'));
+      if (btn) btn.disabled = true;
+      toast('', t('Preparing {n} documents, each in its own tab…', { n }), true);
+      const notes = [], failed = [];
+      try {
+        for (let i = 0; i < n; i++) {
+          const res = await fetch('/order/print-pack?id=' + encodeURIComponent(id) + '&part=transport&doc=' + i);
+          if (!res.ok) { failed.push(await res.text()); if (tabs[i]) tabs[i].close(); continue; }
+          notes.push(decodeURIComponent(res.headers.get('X-Pack-Note') || ''));
+          const url = URL.createObjectURL(await res.blob());
+          if (tabs[i]) tabs[i].location = url; else window.open(url, '_blank');
+        }
+        const blocked = tabs.filter(x => !x).length;
+        if (!notes.length) return toast('err', failed.map(t).join(' · ') || t('Nothing to print.'));
+        const r = await postJson('/order/printed', { id, what: notes.join(', '), part: 'transport' });
+        const msg = r.done || r.printed ? t('Printing: {pack}. The truck is done.', { pack: notes.join(', ') })
+          : t('Printing: {pack}. Print the other document too.', { pack: notes.join(', ') });
+        toast(blocked || failed.length ? 'warn' : 'ok', [msg,
+          blocked && t('The browser blocked {n} tab(s) — allow pop-ups for this page, then print again.', { n: blocked }),
+          failed.length && failed.map(t).join(' · ')].filter(Boolean).join(' '), !!(blocked || failed.length));
+      } catch (err) { tabs.forEach(x => x && x.close()); toast('err', t('Network error: {msg}', { msg: err.message })); }
       finally { if (btn) btn.disabled = false; loadPipeline(); }
     }
 
@@ -943,16 +1059,18 @@
     }
 
     // ── The CMR: pre-filled by the server, checked here, printed ─────────
-    let cmrDraft = null;
+    let cmrDraft = null, cmrForPrintStep = false;
     const linesOf = id => $(id).value.split('\n').map(s => s.trim());
     const setLines = (id, a) => { $(id).value = (a || []).join('\n').replace(/\n+$/, ''); };
-    function closeCmr() { $('cmrModal').classList.remove('open'); cmrDraft = null; }
+    function closeCmr() { $('cmrModal').classList.remove('open'); cmrDraft = null; cmrForPrintStep = false; }
     $('cmrClose').addEventListener('click', closeCmr);
     $('cmrModal').addEventListener('click', e => { if (e.target === $('cmrModal')) closeCmr(); });
     $('modalCmrBtn').addEventListener('click', () => { if (currentOrder) openCmr(currentOrder.id); });
     $('cmrRelease').addEventListener('change', () => cmrDraft && openCmr(cmrDraft.orderId, $('cmrRelease').value));
 
-    async function openCmr(id, release) {
+    async function openCmr(id, release, { forPrintStep } = {}) {
+      // Opened from the Print step's Važtaraštis / CMR button: printing it completes that step.
+      if (!release) cmrForPrintStep = !!forPrintStep;
       $('cmrModal').classList.add('open');
       $('cmrStatus').textContent = t('Filling in the CMR…');
       $('cmrWarn').innerHTML = '';
@@ -972,6 +1090,8 @@
         $('cmrLoadPlace').value = c.loading.place; $('cmrLoadAddress').value = c.loading.address; $('cmrLoadDate').value = c.loading.date;
         $('cmrDocuments').value = c.documents;
         setLines('cmrGoods', c.goods.map(g => g.text));
+        setLines('cmrWeights', (c.weights || []).map(w => `${w.release} ${w.kg}`));
+        $('cmrWeightsWrap').style.display = d.releases.length > 1 || (c.weights || []).length ? '' : 'none';
         $('cmrStatNo').value = c.statNo; $('cmrGross').value = c.grossKg; $('cmrPlates').value = c.plates;
         setLines('cmrInstructions', c.instructions); setLines('cmrReservations', c.reservations);
         $('cmrDriver').value = c.driver; $('cmrEstablished').value = c.establishedIn; $('cmrSpecial').value = c.special || '';
@@ -979,7 +1099,8 @@
           ? t('Remember sender, consignee, place of delivery and carrier for {company}', { company: d.company })
           : t('Remember sender, consignee, place of delivery and carrier for this release');
         const empty = [!c.sender.some(Boolean) && t('1 Sender'), !c.delivery.place && t('3 Place of delivery'), !c.statNo && t('10 Statistical number'), !c.grossKg && t('11 Gross weight')].filter(Boolean);
-        $('cmrWarn').innerHTML = empty.length ? `<div class="warn">${esc(t('Empty — fill in before printing: {list}', { list: empty.join(', ') }))}</div>` : '';
+        $('cmrWarn').innerHTML = (empty.length ? `<div class="warn">${esc(t('Empty — fill in before printing: {list}', { list: empty.join(', ') }))}</div>` : '')
+          + (d.splitNote ? `<div class="warn">${esc(d.splitNote)}</div>` : '');
         $('cmrStatus').textContent = '';
         $('cmrPrint').disabled = false;
       } catch (err) { $('cmrStatus').innerHTML = `<span class="err">${esc(t('Network error: {msg}', { msg: err.message }))}</span>`; }
@@ -995,6 +1116,7 @@
         loading: { place: $('cmrLoadPlace').value.trim(), address: $('cmrLoadAddress').value.trim(), date: $('cmrLoadDate').value.trim() },
         documents: $('cmrDocuments').value.trim(),
         goods: linesOf('cmrGoods').filter(Boolean).map(text => ({ text })),
+        weights: linesOf('cmrWeights').filter(Boolean).map(l => { const m = l.match(/^(\S+)\s+(.+)$/); return m ? { release: m[1], kg: m[2].replace(/kg/i, '').replace(/[\s.,]/g, '') } : { release: l, kg: '' }; }),
         statNo: $('cmrStatNo').value.trim(), grossKg: $('cmrGross').value.trim(), plates: $('cmrPlates').value.trim(),
         instructions: linesOf('cmrInstructions').filter(Boolean), reservations: linesOf('cmrReservations').filter(Boolean),
         driver: $('cmrDriver').value.trim(), establishedIn: $('cmrEstablished').value.trim(), special: $('cmrSpecial').value.trim(),
@@ -1009,7 +1131,12 @@
         const note = decodeURIComponent(res.headers.get('X-Pack-Note') || '');
         const url = URL.createObjectURL(await res.blob());
         if (tab) tab.location = url; else window.open(url, '_blank');
-        toast('ok', t('CMR {number} is open in a new tab, ready to print: {pack}. It is in the CMR register.', { number: cmr.number, pack: note }), true);
+        if (cmrForPrintStep) {
+          const r = await postJson('/order/printed', { id: d.orderId, what: note, part: 'transport' }).catch(() => ({}));
+          toast('ok', r.done || r.printed ? t('Printing: {pack}. The truck is done.', { pack: note })
+            : t('Printing: {pack}. Print the other document too.', { pack: note }), true);
+          loadPipeline();
+        } else toast('ok', t('CMR {number} is open in a new tab, ready to print: {pack}. It is in the CMR register.', { number: cmr.number, pack: note }), true);
         closeCmr();
         if (currentOrder && currentOrder.id === d.orderId) loadOrderCmrs(currentOrder);
       } catch (err) { if (tab) tab.close(); $('cmrStatus').innerHTML = `<span class="err">${esc(t('Network error: {msg}', { msg: err.message }))}</span>`; $('cmrPrint').disabled = false; }

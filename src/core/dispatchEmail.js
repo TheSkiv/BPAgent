@@ -34,6 +34,17 @@ function cargoName(cargo) {
 
 const plateText = p => String(p || '').replace(/\/+/g, '/');   // "MLL371//RZ817" → "MLL371/RZ817"
 
+// A truck of a later day (S64c) — the email says so first, in bold (owner, 2026-11-24: "if its for
+// tomorrow add RYTOJ in bold letters into the email"): "RYTOJ" for tomorrow, "KRAUNASI 27.11" for a
+// day after that. Today's / an earlier day's truck: nothing. withSignature bolds the line.
+const DAY_MARK = /^(RYTOJ|KRAUNASI \d{2}\.\d{2})\b/;
+function dayMarker(date, now = new Date()) {
+  const ymd = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const tomorrow = new Date(now); tomorrow.setDate(tomorrow.getDate() + 1);
+  if (!date || date <= ymd(now)) return [];
+  return [date === ymd(tomorrow) ? 'RYTOJ' : `KRAUNASI ${date.slice(8)}.${date.slice(5, 7)}`, ''];
+}
+
 // order: an orderStore order (with loadsFrom); date: its order file's date; bagKg: from the cargo.
 function composeDispatch(order, date, bagKg) {
   const vessel   = order.loadsFrom?.vessel || '';
@@ -46,6 +57,7 @@ function composeDispatch(order, date, bagKg) {
 
   const subject = [vessel, cargo, plates].filter(Boolean).join(' ');
   const text = [
+    ...dayMarker(date),
     'Laba diena,',
     '',
     `${cargo}${bags ? ` – ${bags} big bags` : ''}`,
@@ -78,6 +90,7 @@ function composeBulkDispatch(order, date, { vessel, company }) {
   const missing  = [!vessel && 'vessel', !driver && 'driver'].filter(Boolean);
   const subject  = `${plates} - ${lt || ordered} (palaidas)`;
   const text = [
+    ...dayMarker(date),
     'Laba diena,',
     '',
     `${plates}${driver ? ' ' + driver : ''}`,
@@ -143,7 +156,7 @@ function signatureHtml(logoSrc = `cid:${LOGO_CID}`) {
 function withSignature(text) {
   const body = String(text).replace(/\r?\n/g, '\r\n').trimEnd();
   const html = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>`
-    + body.split('\r\n').map(l => `<p style="margin:0;${FONT}">${l.trim() ? escHtml(l) : '&nbsp;'}</p>`).join('\n')
+    + body.split('\r\n').map(l => `<p style="margin:0;${FONT}">${!l.trim() ? '&nbsp;' : DAY_MARK.test(l.trim()) ? `<b>${escHtml(l)}</b>` : escHtml(l)}</p>`).join('\n')
     + `\n<p style="margin:0;${FONT}">&nbsp;</p>\n${signatureHtml()}\n</body></html>`;
   return {
     text: `${body}\r\n\r\n${signatureText()}`,

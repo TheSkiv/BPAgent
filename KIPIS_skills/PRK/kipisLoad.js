@@ -1,5 +1,5 @@
 const { getPage }         = require('../../src/core/browser');
-const { navigateToCargo, findRowByPlate } = require('./navigateToCargo');
+const { navigateToCargo, prepareFiling } = require('./navigateToCargo');
 const { withAutomation }  = require('../safePage');
 
 const KIPIS_URL = 'https://kipis.lt';
@@ -9,9 +9,11 @@ async function run(data) {
   const order = data.order || null;   // the order-store record being filed (A6: picks its own Excel row)
   const t0 = Date.now();   // S50: step timings in the log, from here
 
-  // Validate plate exists in Excel before doing anything
+  // The order's data, checked before KIPIS is touched (S71): the Excel row (throws if not found or
+  // ambiguous), the weights and the order's source. A data problem stops here.
   console.log(`kipisLoad: looking up plate "${plate}" in orders Excel...`);
-  findRowByPlate(plate, order); // throws if not found or ambiguous
+  const prepared = await prepareFiling(plate, order);
+  if (prepared.blocked) return { submitted: false, check: null, fieldCheck: null, blocked: prepared.blocked, needsLotOwners: !!prepared.needsLotOwners };
 
   console.log(`kipisLoad: running PRK for plate: ${plate}`);
 
@@ -27,7 +29,7 @@ async function run(data) {
   console.log(`  [timing] KIPIS home loaded: ${((Date.now() - t0) / 1000).toFixed(1)} s`);
 
   // Pateikti guard armed for the whole run (armed after the home page loads: the flag is per origin).
-  const result = await withAutomation(page, () => navigateToCargo(page, { plate, order, t0 }));
+  const result = await withAutomation(page, () => navigateToCargo(page, { plate, order, t0, prepared }));
 
   console.log(`kipisLoad: workflow complete. [timing] total ${((Date.now() - t0) / 1000).toFixed(1)} s`);
   return result || { submitted: false };

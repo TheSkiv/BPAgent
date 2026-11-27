@@ -17,16 +17,36 @@ const ourOpenDraft = o => {
 };
 
 function applyKipisList(listed, { recordExistingPrk }) {
-  const days = [orderStore.daysAgo(0), orderStore.daysAgo(1)];
+  // Today, yesterday and later days (S64c: a truck for tomorrow filed today is followed too — a PRK
+  // only counts for a truck when made on or after the truck's own day, below).
+  const days = orderStore.workDays();
   const orders = () => days.flatMap(d => orderStore.listOrders(d));
   const changed = [];
   const superseded = [];   // our draft numbers a colleague's PRK replaced this run
+  // A trip of the same plate and day already done with no PRK number on it (the terminal's email
+  // confirmed it) owns a finished PRK in the list. Another order of that plate takes a finished PRK
+  // only when the list has more of them than such trips (same rule as server.js listedPrkFor).
+  // MLL365//RZ815, 2026-11-25: its second trip (LP-155031, 16:06) was closed the next morning as
+  // "loaded" on the first trip's Užbaigtas 261125-001360-PRK.
+  const belongsToDoneTrip = (o, all) => {
+    const day = orderStore.dateOf(o.id) || '';
+    const doneBlind = all.filter(x => x.id !== o.id && x.plateNorm === o.plateNorm && orderStore.dateOf(x.id) === day
+      && x.state === 'done' && !x.docs?.PRK?.number).length;
+    if (!doneBlind) return false;
+    const claimed = new Set(all.map(x => x.docs?.PRK?.number).filter(Boolean));
+    const finished = listed.filter(d => d.plateNorm && d.plateNorm.includes(o.plateNorm) && d.created >= day
+      && PRK_LOADED.test(String(d.status || '').split('\n')[0].trim()) && !claimed.has(d.number));
+    return finished.length <= doneBlind;
+  };
   for (const doc of listed) {
     if (!/autotransport/i.test(doc.transport || '') || !doc.plateNorm) continue;
     const status = String(doc.status || '').split('\n')[0].trim();
     const all = orders();
     if (all.some(o => o.ourDraft?.number === doc.number)) continue;   // our replaced draft: the sweep deletes it
-    const own = all.find(o => o.docs?.PRK?.number === doc.number);
+    // A record that was taken to another day keeps the draft's number but handed the draft on —
+    // the order it went to owns it (owner, 2026-11-24: KTU519//FD377's 006341 went Patvirtintas,
+    // the cancelled 2026-11-24-022 took the status and tomorrow's 2026-11-25-001 stayed Ruošiamas).
+    const own = all.find(o => o.docs?.PRK?.number === doc.number && !orderStore.handedOnDraft(o)) || all.find(o => o.docs?.PRK?.number === doc.number);
     if (own) {
       if (own.docs.PRK.status !== status) {
         orderStore.attachDocument(own.id, { type: 'PRK', number: doc.number, status }, { actor: 'kipis', date: orderStore.dateOf(own.id) });
@@ -69,7 +89,8 @@ function applyKipisList(listed, { recordExistingPrk }) {
       }
     }
     const open = all.filter(o => !orderStore.CLOSED_STATES.includes(o.state) && o.plateNorm && doc.plateNorm.includes(o.plateNorm)
-      && doc.created >= (orderStore.dateOf(o.id) || ''));
+      && doc.created >= (orderStore.dateOf(o.id) || '')
+      && !(PRK_LOADED.test(status) && belongsToDoneTrip(o, all)));
     if (open.length) {
       // S41 (owner, 2026-11-12): a colleague filed and submitted their own PRK for a truck we had
       // a Ruošiamas draft for. The truck takes their PRK and moves on (Email, or Print for bulk);

@@ -1,17 +1,19 @@
 const XLSX = require('xlsx');
 
-const { todayFilePath } = require('../../src/core/dateManager');
-const { checkPrkCompletion, readBackIssues, captureFormState } = require('./checkPrk');
+const { filePathFor } = require('../../src/core/dateManager');
+const { readBackIssues } = require('./checkPrk');
 const INSTRUCTIONS_PATH = 'C:\\PortSystem\\Instructions\\Instructions.xlsx';
 
 const PAYER_CODE = 'LT242134730';
 const PAYER_NAME = 'UAB "BPA"';
 
-// Safety default: fill the PRK form but do NOT submit. Set KIPIS_DRY_RUN=false to auto-submit.
+// Safety default: fill the PRK form but do NOT save it. Set KIPIS_DRY_RUN=false to press Saugoti
+// (save the draft). Pateikti is never pressed either way (RULES.md Rule 1).
 const DRY_RUN = process.env.KIPIS_DRY_RUN !== 'false';
 
-function readExcel() {
-  const workbook = XLSX.readFile(todayFilePath());
+// date: the order's own day — a truck for tomorrow has its row in tomorrow's file. Default today.
+function readExcel(date) {
+  const workbook = XLSX.readFile(filePathFor(date));
   const sheet = workbook.Sheets[workbook.SheetNames[0]];
   return XLSX.utils.sheet_to_json(sheet);
 }
@@ -40,10 +42,12 @@ function cargoMatches(instructionsCargo, ordersCargo) {
 // Excel holds several rows for that plate (a same-day second trip), the order being filed picks
 // its own row by cargo and received time; still more than one → stop, never file the first.
 function findRowByPlate(inputPlate, order = null) {
-  const data = readExcel();
+  const data = readExcel((String(order?.id || '').match(/^(\d{4}-\d{2}-\d{2})-/) || [])[1]);
   const needle = normalizePlate(inputPlate);
   let rows = data.filter(r => normalizePlate(String(r['Plate'] || r['plate'] || '')) === needle);
   if (!rows.length) throw new Error(`Plate "${inputPlate}" not found in orders Excel`);
+  // Identical rows are one truck written twice, not two trips (2026-11-24, KTU519//FD377).
+  rows = rows.filter((r, i) => rows.findIndex(x => JSON.stringify(x) === JSON.stringify(r)) === i);
   if (rows.length > 1 && order) {
     const same = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
     const received = order.email?.received || order.received || '';
@@ -315,9 +319,67 @@ async function searchLots(page, keyword) {
   return { rows, tableRows, lotCount, truncated: lotCount >= SEARCH_LIMIT };
 }
 
+// Everything a filing needs that does not need KIPIS: the order's Excel row, the weights, the
+// one-truck cap and whose cargo on which vessel. Runs before KIPIS is opened (S71), so a data
+// problem never takes the operator's window. Returns { blocked } or the values the filing uses.
+// The order record and the Excel row are separate copies; a filing types what the Excel row says,
+// so that row is what is checked here (S71: two orders passed the order's check, then failed in
+// KIPIS with "Field Weight not found in row").
+async function prepareFiling(plate, order = null) {
+  const row = findRowByPlate(plate, order);
+  console.log('Matched Excel row for plate:', row['Plate']);
+  const cargoName = row['Cargo'] || row['cargo'] || '';
+  const missing = [!cargoName && 'cargo', !(Number(row['Weight'] || row['weight']) > 0) && 'weight'].filter(Boolean);
+  if (missing.length) {
+    const blocked = `the orders Excel row for ${plate} has no ${missing.join(' or ')} — enter it in the truck's window`;
+    console.warn(`Not filing: ${blocked}`);
+    return { blocked };
+  }
+
+  const weight     = getWeight(row);
+  const bagKg      = getBagKg(cargoName);
+  const packaging  = isBulkRow(row) ? 'bulk' : 'bagged';
+  // BULK has no bags: Vietų skaičius stays empty and nothing is added to the gross (owner,
+  // 2026-11-12 — a bulk PRK came out with Vietų skaičius 45).
+  const bags       = packaging === 'bulk' ? 0 : Math.round(weight / bagKg);
+  // Gross weight: what the operator entered on the dashboard goes into the PRK as written
+  // (operator, 2026-11-10 — it was recomputed and the entered figure ignored); only when the
+  // field is empty is it weight + 1 kg per bag.
+  const enteredGross = Number(String(row['Gross Weight'] ?? '').replace(/[\s,]/g, '')) || 0;
+  const total      = enteredGross || weight + bags;
+  console.log(`Weight: ${weight}, bag size: ${bagKg} kg, Bags: ${bags}, Total bruto: ${total}${enteredGross ? ' (entered on the dashboard)' : ''}, packaging: ${packaging}`);
+  // S66 (owner, 2026-11-20): one truck never carries more than MAX_TRUCK_KG net. EZV710//DJ700 was
+  // filed at 75 600 kg (one važtaraštis attached three times, summed).
+  const { MAX_TRUCK_KG } = require('../../src/core/emailExtract');
+  if (weight > MAX_TRUCK_KG) {
+    const blocked = `weight ${weight} kg is more than one truck carries (${MAX_TRUCK_KG} kg) — check the važtaraščiai and correct the weight in the truck's window`;
+    console.warn(`Not filing: ${blocked}`);
+    return { blocked };
+  }
+
+  // ── Whose cargo, on which vessel (owners.js) ─────────────────────────────────
+  // The order's company → its Helm/Yara release (seller + vessel), or a self-loader's own lots.
+  // Never "every vessel that has this cargo": that loaded one owner's trucks from another's lot.
+  const owners   = require('../../src/core/owners');
+  const registry = require('../../src/core/lotRegistry');
+  const { deriveCompany } = require('../../src/core/senderCompanies');
+  const company = deriveCompany(row['Sender'] || '');
+  const { pendingReleaseKg } = require('../../src/core/orderStore');
+  const source  = await owners.resolveOrder({ company, cargo: cargoName, grossKg: total }, registry.ownLotsOf, pendingReleaseKg);
+  if (source.stop) {
+    const blocked = `order source — ${source.stop}`;
+    console.warn(`Not filing: ${blocked}`);
+    return { blocked, needsLotOwners: true };
+  }
+  console.log(`Loads from: ${source.note}`);
+  return { row, cargoName, weight, bagKg, packaging, bags, enteredGross, total, company, source };
+}
+
 async function navigateToCargo(page, data = {}) {
   const t0 = data.t0 || Date.now();
   const lap = what => console.log(`  [timing] ${what}: ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+  const prep = data.plate ? (data.prepared || await prepareFiling(data.plate, data.order)) : null;
+  if (prep?.blocked) return { submitted: false, check: null, fieldCheck: null, blocked: prep.blocked, needsLotOwners: !!prep.needsLotOwners };
   await page.waitForLoadState('networkidle');
 
   console.log('Clicking Sekimas...');
@@ -347,38 +409,9 @@ async function navigateToCargo(page, data = {}) {
   let packagingWarning = null;
   let saveClicked = false;
   try {
-    const row = findRowByPlate(data.plate, data.order);
-    console.log('Matched Excel row for plate:', row['Plate']);
-
-    const cargoName   = row['Cargo'] || row['cargo'] || '';
-    const weight     = getWeight(row);
-    const bagKg      = getBagKg(cargoName);
-    const packaging  = isBulkRow(row) ? 'bulk' : 'bagged';
-    // BULK has no bags: Vietų skaičius stays empty and nothing is added to the gross (owner,
-    // 2026-11-12 — a bulk PRK came out with Vietų skaičius 45).
-    const bags       = packaging === 'bulk' ? 0 : Math.round(weight / bagKg);
-    // Gross weight: what the operator entered on the dashboard goes into the PRK as written
-    // (operator, 2026-11-10 — it was recomputed and the entered figure ignored); only when the
-    // field is empty is it weight + 1 kg per bag.
-    const enteredGross = Number(String(row['Gross Weight'] ?? '').replace(/[\s,]/g, '')) || 0;
-    const total      = enteredGross || weight + bags;
-    console.log(`Weight: ${weight}, bag size: ${bagKg} kg, Bags: ${bags}, Total bruto: ${total}${enteredGross ? ' (entered on the dashboard)' : ''}, packaging: ${packaging}`);
-
-    // ── Whose cargo, on which vessel (owners.js) ─────────────────────────────────
-    // The order's company → its Helm/Yara release (seller + vessel), or a self-loader's own lots.
-    // Never "every vessel that has this cargo": that loaded one owner's trucks from another's lot.
+    const { row, cargoName, weight, bagKg, packaging, bags, enteredGross, total, company, source } = prep;
     const owners   = require('../../src/core/owners');
     const registry = require('../../src/core/lotRegistry');
-    const { deriveCompany } = require('../../src/core/senderCompanies');
-    const company = deriveCompany(row['Sender'] || '');
-    const { pendingReleaseKg } = require('../../src/core/orderStore');
-    const source  = await owners.resolveOrder({ company, cargo: cargoName, grossKg: total }, registry.ownLotsOf, pendingReleaseKg);
-    if (source.stop) {
-      blocked = `order source — ${source.stop}`;
-      console.warn(`Not filing: ${blocked}`);
-      return { submitted: false, check, fieldCheck, blocked, needsLotOwners: true };
-    }
-    console.log(`Loads from: ${source.note}`);
     const vesselNames = source.vessels;
 
     // ── Find the lots of this cargo on every stock vessel ───────────────────────
@@ -456,7 +489,6 @@ async function navigateToCargo(page, data = {}) {
     await checkbox.first().scrollIntoViewIfNeeded();
     await checkbox.first().click();
     console.log(`Checkbox ticked: lot ${choice.pick.lot} (${choice.pick.vessel}), storage row with ${choice.pick.weightKg} kg`);
-    const vesselName = choice.pick.vessel;
 
     console.log('Clicking Krauti button to open popup...');
     await page.locator('input[type="button"][value="Krauti"]').click();
@@ -528,7 +560,9 @@ async function navigateToCargo(page, data = {}) {
 
       console.log('Clicking Pridėti (Į autotransportą)...');
 
-      await page.getByRole('button', { name: /pridėti/i }).first().click();
+      // The transport section's own Pridėti (S71): a bare "first Pridėti on the page" would press
+      // another section's button if KIPIS ever put one above it. Same selector as setTransportPlates.
+      await page.locator('input[type="submit"][value="Pridėti"][name*=":prkr_info:transportas:"]').first().click();
       await page.waitForLoadState('networkidle');
 
       console.log('Filling Markė...');
@@ -559,17 +593,6 @@ async function navigateToCargo(page, data = {}) {
       // A saved transport row shows its plate as text (input values do not count here).
       ...plates.map(p => ({ field: `Transportas ${p}`, locator: page.getByText(p), expected: p, kind: 'present' })),
     ]);
-    // A saved transport row shows its plate as text, not an input, so captureFormState misses it
-    // and the model reported the plate as empty (seen live 2026-11-10). Give it the rows' text.
-    const transportRows = [];
-    for (const p of plates) {
-      const el = page.getByText(p).first();
-      if (!await el.count()) continue;
-      const text = await el.evaluate(n => (n.closest('tr') || n).innerText.replace(/\s+/g, ' ').trim());
-      transportRows.push({ label: 'Į autotransportą (saved transport row)', name: '', type: 'text', value: text.slice(0, 200) });
-    }
-    const mainTabFields = [...transportRows, ...(await captureFormState(page)).fields];
-
     lap('main tab filled, transport added');
     console.log('Navigating to Kroviniai tab...');
     await page.locator('a[onclick*="prkr_kroviniai"]').click();
@@ -614,48 +637,12 @@ async function navigateToCargo(page, data = {}) {
     }
 
     lap('cargo line filled, read-back done');
-    // AI check of the completed form, before Saugoti. Never proceeds past Saugoti — see RULES.md.
-    // Not for BULK (owner, 2026-11-12, S52): it was 8.3 s of an 18.7 s filing while the operator
-    // waits, and a bulk form has no bag count or loading text — the field read-back above already
-    // checks every value this run types in (Rule 3).
-    if (packaging === 'bulk') {
-      check = { ok: true, skipped: true, issues: [], summary: 'skipped for BULK — the field read-back verifies every value filled' };
-      console.log('AI check skipped (BULK) — saving on the field read-back.');
-    } else {
-    console.log('Running AI completion check...');
-    check = await checkPrkCompletion(page, {
-      plate:        plates.join(', '),
-      cargo:        cargoName,
-      vessel:       vesselName,
-      orderWeight:  weight,
-      bagKg,
-      bags,
-      grossWeight:  total,
-      ...(enteredGross ? { grossEnteredByOperator: true } : {}),
-      instructions,
-      payerCode:    PAYER_CODE,
-      payerName:    PAYER_NAME,
-      ...(countryFilled ? { receiverCountry: countryFilled } : {}),
-      ...(senderCountryFilled ? { senderCountry: senderCountryFilled } : {}),
-    }, mainTabFields);
-    }
-
-    lap('AI check done');
-    if (check.skipped)          { /* logged above */ }
-    else if (check.ok === null) console.warn(`AI check could not run: ${check.summary}`);
-    else if (check.ok)          console.log(`AI check PASSED — no problem with any value this run filled. (Model's note: ${check.summary})`);
-    else {
-      console.warn(`AI check FAILED: ${check.summary}`);
-      for (const i of check.issues) console.warn(`  [${i.severity}] ${i.field}: expected "${i.expected}", found "${i.found}"`);
-    }
-    for (const i of check.ignored || []) console.log(`  (not blocking — not a field this run fills) ${i.field}: expected "${i.expected}", found "${i.found}"`);
-
-    // RULES.md Rule 3 — never save an unverified form. The read-back must always pass; the AI check
-    // must not have failed. AI unavailable + read-back passed is enough to save (ROADMAP D2).
+    // No AI check before Saugoti (owner, 2026-11-27, S71; bulk since S52): it could only block on
+    // values the field read-back above already compares exactly, and passed 126 of 126 filings.
+    // RULES.md Rule 3 is met by the read-back: never save when it fails.
+    check = { ok: true, skipped: true, issues: [], summary: 'no AI check — the field read-back verifies every value filled (S71)' };
     if (!fieldCheck.ok) {
       blocked = 'field read-back failed: ' + fieldIssues.map(i => `${i.field} expected "${i.expected}", found "${i.found}"`).join('; ');
-    } else if (check.ok === false) {
-      blocked = `AI check failed: ${check.summary}`;
     }
 
     if (DRY_RUN) {
@@ -664,7 +651,6 @@ async function navigateToCargo(page, data = {}) {
     } else if (blocked) {
       console.warn(`Not clicking Saugoti — ${blocked}. The form is left open in KIPIS for manual review.`);
     } else {
-      if (check.ok === null) console.log('Saving on the field read-back alone (AI check unavailable — ROADMAP D2).');
       console.log('Saving PRK draft (Saugoti)...');
       const saveBtn = page.locator('input[type="submit"][value="Saugoti"]:visible').last();
       await saveBtn.scrollIntoViewIfNeeded();
@@ -696,7 +682,8 @@ async function navigateToCargo(page, data = {}) {
     throw error;
   }
 
-  return { submitted, check, fieldCheck, blocked, prkNumber: saved?.number || null, prkStatus: saved?.status || null, loadsFrom, packagingWarning };
+  // A block that reaches here came from the checks of a filled form: that form is still open.
+  return { submitted, check, fieldCheck, blocked, formOpen: !!blocked, prkNumber: saved?.number || null, prkStatus: saved?.status || null, loadsFrom, packagingWarning };
 }
 
 // Bagged cargo: the PRK's cargo line must say Pakuotės rūšis "43, Krepšys" (bag), or Pateikti is
@@ -932,4 +919,4 @@ async function setDraftWeight(page, number, { total, bags, bagged }) {
   return { number, before, after: { total, bags: bagged ? bags : 0 } };
 }
 
-module.exports = { navigateToCargo, getInstructions, findRowByPlate, searchLots, isOurStorage, isRecentDoc, getBagKg, confirmSaved, setBagPackaging, amendDraft, setTransportPlates, kipisPlate, draftWeights, setDraftWeight };
+module.exports = { navigateToCargo, prepareFiling, getInstructions, findRowByPlate, searchLots, isOurStorage, isRecentDoc, getBagKg, confirmSaved, setBagPackaging, amendDraft, setTransportPlates, kipisPlate, draftWeights, setDraftWeight };

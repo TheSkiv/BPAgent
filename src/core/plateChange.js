@@ -10,7 +10,9 @@ function applyPlateChange(id, plate, { actor = 'operator', why = '' } = {}) {
   const r = orderStore.changePlate(String(id), plate, { actor });
   if (r.error || r.unchanged) return r;
   const { renamePlate } = require('./ordersExcel');
-  const inExcel = orderStore.dateOf(r.order.id) === todayString() && renamePlate(r.old, r.order.plate);
+  // Today's or a later day's truck: its row is in its own day's file. Yesterday's file is left as it was.
+  const day = orderStore.dateOf(r.order.id);
+  const inExcel = day >= todayString() && renamePlate(r.old, r.order.plate, day);
   const { saveEmailData, getEmailData } = require('./emailCache');
   const mail = getEmailData(r.old);
   if (mail) saveEmailData(r.order.plate, mail);

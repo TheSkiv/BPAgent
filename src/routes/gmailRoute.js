@@ -13,8 +13,8 @@ function formatReceived(dateStr) {
     return dateStr || '';
   }
 }
-const { isAuthorized, checkConnection, fetchRecentEmails, unmarkSeen, fetchEmailsMatching, fetchAttachmentText } = require('../core/imapMail');
-const { extractAll, extractPlatePairs, extractPlates, stripHtml, waybillWeightKg, extractWeight, bareTonnesKg } = require('../core/emailExtract');
+const { isAuthorized, checkConnection, fetchRecentEmails, unmarkSeen, fetchEmailsMatching, fetchAttachmentText, fetchMessage } = require('../core/imapMail');
+const { extractAll, extractPlatePairs, extractPlates, stripHtml, waybillWeightKg, extractWeight, bareTonnesKg, MAX_TRUCK_KG } = require('../core/emailExtract');
 const { extractOrders } = require('../core/aiExtract');
 const { deliveryFromText } = require('../core/cmr');
 const { applyPlateChange } = require('../core/plateChange');
@@ -22,13 +22,14 @@ const { applyPlateChange } = require('../core/plateChange');
 // S59: the open truck (today / yesterday) a later email corrects: same company (sender's domain),
 // shares a plate with it, names more plates or a different trailer — never fewer (a reply that
 // only mentions the tractor changes nothing). More than one candidate → not sure, none.
-function plateCorrectionFor(plates, from) {
+// days: where to look — today and yesterday, or the later day a truck's email gives.
+function plateCorrectionFor(plates, from, days = [orderStore.daysAgo(0), orderStore.daysAgo(1)]) {
   const dom = s => ((String(s || '').match(/<([^>]+)>/) || [, s || ''])[1].split('@')[1] || '').trim().toLowerCase();
   const norm = p => String(p).replace(/[^\p{L}\d]/gu, '').toLowerCase();
   const mine = plates.map(norm).filter(Boolean);
   const d = dom(from);
   if (!d || !mine.length) return null;
-  const hits = [...orderStore.listOrders(), ...orderStore.listOrders(orderStore.daysAgo(1))].filter(o => {
+  const hits = days.flatMap(day => orderStore.listOrders(day)).filter(o => {
     if (orderStore.CLOSED_STATES.includes(o.state) || dom(o.email?.from) !== d) return false;
     const theirs = String(o.plate || '').split(/\/+/).map(norm).filter(Boolean);
     if (!theirs.some(p => mine.includes(p))) return false;
@@ -36,6 +37,22 @@ function plateCorrectionFor(plates, from) {
     return !mine.every(p => theirs.includes(p));
   });
   return hits.length === 1 ? hits[0] : null;
+}
+
+// S64c: the later day of an open truck this email (without a day of its own) is about — same
+// company, a shared plate — when nothing open today or yesterday shares a plate with it. One day
+// only; otherwise null (today, as before).
+function laterDayFor(plates, from) {
+  const dom = s => ((String(s || '').match(/<([^>]+)>/) || [, s || ''])[1].split('@')[1] || '').trim().toLowerCase();
+  const norm = p => String(p).replace(/[^\p{L}\d]/gu, '').toLowerCase();
+  const mine = plates.map(norm).filter(Boolean);
+  const d = dom(from);
+  if (!d || !mine.length) return null;
+  const about = o => !orderStore.CLOSED_STATES.includes(o.state) && dom(o.email?.from) === d
+    && String(o.plate || '').split(/\/+/).map(norm).some(p => mine.includes(p));
+  if ([orderStore.daysAgo(0), orderStore.daysAgo(1)].some(day => orderStore.listOrders(day).some(about))) return null;
+  const days = [...new Set(orderStore.listFuture().filter(about).map(o => orderStore.dateOf(o.id)))];
+  return days.length === 1 ? days[0] : null;
 }
 
 // AI email extraction is the active path; set AI_EXTRACT=false to fall back to the (paused)
@@ -95,28 +112,87 @@ const ymd = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')
 // The day that ends the truck's own line — "11.16" (month.day; day.month is tried too) or a full
 // date — when it is after today and at most 10 days ahead. Anything else → null: the truck is
 // for today, as before. Two different days that both fit → not sure, null.
+//
+// 2026-11-27 (owner: "DBG222 is for Monday, not today"), two more places a day is written:
+//   - a loading table, flattened to one cell per line: the plates, then a few lines later the
+//     "Loading date" cell alone on its line (UHB's "Release 296792 DAP 2026-11-30");
+//   - the subject: one date in it ("Release 296792   DAP  2026-11-30");
+//   - a weekday next to a loading word in the email's own text ("Pirmadienį krausis:" above the
+//     plates — Agrokoncernas, BAU52524 and WGM8627V), as "rytoj" below.
+// Today's date counts too: an email that names today and a later day is not sure → today.
+function datesAt(t, now, { whole = false } = {}) {
+  const end = whole ? '^\\s*' : '';
+  const iso = t.match(new RegExp(`${end}(?<!\\d)(20\\d\\d)[.\\-/](\\d{1,2})[.\\-/](\\d{1,2})\\.?\\s*$`));
+  const lt  = !iso && t.match(new RegExp(`${end}(?<![\\d.,:])(\\d{1,2})\\.(\\d{1,2})\\.(20\\d\\d)\\.?\\s*$`));
+  const short = !iso && !lt && t.match(new RegExp(`${end}(?<![\\d.,:])(\\d{1,2})\\.(\\d{1,2})\\.?\\s*$`));
+  const tries = iso ? [[+iso[1], +iso[2], +iso[3]]] : lt ? [[+lt[3], +lt[2], +lt[1]]]
+    : short ? [[0, +short[1], +short[2]], [0, +short[2], +short[1]]] : [];
+  const out = [];
+  for (const [y, m, d] of tries) {
+    for (const year of y ? [y] : [now.getFullYear(), now.getFullYear() + 1]) {
+      const dt = new Date(year, m - 1, d);
+      if (dt.getMonth() !== m - 1 || dt.getDate() !== d) continue;
+      out.push(ymd(dt));
+    }
+  }
+  return out;
+}
+// Lithuanian / English weekday stems → getDay() number.
+const WEEKDAYS = [
+  [/(?<!\p{L})(pirmadien\p{L}*|monday)(?!\p{L})/iu, 1], [/(?<!\p{L})(antradien\p{L}*|tuesday)(?!\p{L})/iu, 2],
+  [/(?<!\p{L})(trečiadien\p{L}*|treciadien\p{L}*|wednesday)(?!\p{L})/iu, 3], [/(?<!\p{L})(ketvirtadien\p{L}*|thursday)(?!\p{L})/iu, 4],
+  [/(?<!\p{L})(penktadien\p{L}*|friday)(?!\p{L})/iu, 5], [/(?<!\p{L})(šeštadien\p{L}*|sestadien\p{L}*|saturday)(?!\p{L})/iu, 6],
+  [/(?<!\p{L})(sekmadien\p{L}*|sunday)(?!\p{L})/iu, 0],
+];
+// A loading word on the same line — a weekday alone ("we sent it on Monday") never moves a truck.
+const LOADING = /kraus|krauna|pakrau|pakrov|atvyk|atvažiuo|atvaziuo|\bload|arriv/i;
 function loadDay(plates, email, now = new Date()) {
   const today = ymd(now);
   const last = new Date(now); last.setDate(last.getDate() + 10);
   const days = new Set();
-  for (const line of newPart(email.body).split('\n')) {
-    const sq = squash(line);
-    if (!plates.some(p => sq.includes(squash(p)))) continue;
-    const t = line.trim();
-    const iso = t.match(/(?<!\d)(20\d\d)[.\-/](\d{1,2})[.\-/](\d{1,2})\.?$/);
-    const lt  = !iso && t.match(/(?<![\d.,:])(\d{1,2})\.(\d{1,2})\.(20\d\d)\.?$/);
-    const short = !iso && !lt && t.match(/(?<![\d.,:])(\d{1,2})\.(\d{1,2})\.?$/);
-    const tries = iso ? [[+iso[1], +iso[2], +iso[3]]] : lt ? [[+lt[3], +lt[2], +lt[1]]]
-      : short ? [[0, +short[1], +short[2]], [0, +short[2], +short[1]]] : [];
-    for (const [y, m, d] of tries) {
-      for (const year of y ? [y] : [now.getFullYear(), now.getFullYear() + 1]) {
-        const dt = new Date(year, m - 1, d);
-        if (dt.getMonth() !== m - 1 || dt.getDate() !== d) continue;
-        if (ymd(dt) > today && ymd(dt) <= ymd(last)) days.add(ymd(dt));
-      }
+  const keep = list => { for (const d of list) if (d >= today && d <= ymd(last)) days.add(d); };
+  const lines = newPart(email.body).split('\n').map(l => l.trim());
+  const isPlateLine = l => { const sq = squash(l); return !!sq && plates.some(p => sq.includes(squash(p))); };
+  const platePair = /^[A-Z0-9 ]{4,10}\s*\/{1,2}\s*[A-Z0-9 ]{3,10}$/i;   // the next row's "ABC123/XY456"
+  lines.forEach((line, i) => {
+    if (!isPlateLine(line)) return;
+    keep(datesAt(line, now));                          // "MFJ895/LM849 Maksim Kyryliuk    11.16"
+    // The table row's date cell: a lone date within the next 4 lines, before another truck's plates.
+    for (const next of lines.slice(i + 1, i + 5)) {
+      if (platePair.test(next)) break;
+      const d = datesAt(next, now, { whole: true });
+      if (d.length) { keep(d); break; }
     }
+  });
+  if (!days.size) keep(datesAt(String(email.subject || '').trim(), now));   // "… DAP  2026-11-30"
+  if (days.size) {
+    const later = [...days];
+    return later.length === 1 && later[0] > today ? later[0] : null;
   }
-  return days.size === 1 ? [...days][0] : null;
+  // A weekday next to a loading word in the email's own text: its next date after today.
+  const ownText = `${email.subject || ''}\n${newPart(email.body)}`;
+  const named = new Set();
+  for (const l of ownText.split('\n')) {
+    if (!LOADING.test(l)) continue;
+    for (const [re, wd] of WEEKDAYS) if (re.test(l)) named.add(wd);
+  }
+  if (named.size === 1) {
+    const wd = [...named][0];
+    if (wd === now.getDay()) return null;              // "Monday" on a Monday: today
+    const t = new Date(now);
+    do t.setDate(t.getDate() + 1); while (t.getDay() !== wd);
+    return ymd(t);
+  }
+  if (named.size > 1) return null;
+  // No date on the truck's line: the word "tomorrow" in the email's own text (owner, 2026-11-24,
+  // KTU519//FD377: "KRAUSIS RYTOJ" sent at 15:23 was put on today and matched this morning's PRK).
+  // Not "ne rytoj" / "not tomorrow"; quoted earlier emails are cut off by newPart.
+  const own = `${email.subject || ''}\n${newPart(email.body)}`;
+  const word = /(?<!\p{L})(?:(ne|not)\s+)?(rytoj|rytojaus|tomorrow|завтра)(?!\p{L})/giu;
+  let m, tomorrow = false;
+  while ((m = word.exec(own))) { if (m[1]) return null; tomorrow = true; }
+  if (tomorrow) { const t = new Date(now); t.setDate(t.getDate() + 1); return ymd(t); }
+  return null;
 }
 
 // Trucks waiting for their day: [{ date, plate, order, email, heldAt }]. On that day the mail
@@ -163,7 +239,7 @@ function holdTruck(day, order, email) {
 // the day ends; kept in memory only.
 let unread = { day: '', list: [] };
 function knownPlates() {
-  const all = [...orderStore.listOrders(), ...orderStore.listOrders(orderStore.daysAgo(1))]
+  const all = orderStore.workDays().flatMap(d => orderStore.listOrders(d))
     .flatMap(o => [...String(o.plate || '').split(/\/+/), ...(o.previousPlates || [])])
     .concat(loadHeld().flatMap(h => h.order.plates));
   return all.map(squash).filter(Boolean);
@@ -204,7 +280,7 @@ function cancelForWaybill(email) {
   const trailer = (text.match(/puspriekab\S*\s+valstybinis\s+numeris:\s*([A-Z0-9]{4,10})/i) || [])[1] || '';
   const plateKey = orderStore.normalizePlate(`${tractor}${trailer}`);
   const done = [];
-  for (const day of [orderStore.daysAgo(0), orderStore.daysAgo(1)]) {
+  for (const day of orderStore.workDays()) {   // today, yesterday and later days (S64c)
     for (const o of orderStore.listOrders(day)) {
       if (orderStore.CLOSED_STATES.includes(o.state) || senderOf(o.email?.from) !== senderOf(email.from)) continue;
       const cachedNumbers = waybillNumbers((getEmailData(o.plate, day) || {}).attachments);
@@ -237,8 +313,9 @@ function cancelForWaybill(email) {
 // Disclaimer words ("gavote žinutę per klaidą", "received in error") are deliberately not here:
 // a 30-day scan matched them in 32 of 239 replies (2026-11-12).
 const WITHDRAWN = /(lai[šs]kas\s+(buvo\s+)?ne\s+jums|ne\s+jums\s+skirt|klaidingai\s+i[šs]si|at[šs]auki|at[šs]aukt|nebereik|nebeatvyks|nebeva[žz]iuos|not\s+for\s+you|sent\s+by\s+mistake|please\s+(ignore|disregard)|\bcancel(led)?\b)/i;
-const isReply = subject => /^\s*(re|ats|aw|sv)\s*:/i.test(subject || '');
-const threadOf = s => String(s || '').replace(/^(\s*(re|fw|fwd|aw|sv|ats|pers)\s*:|\s*[:\-–—]+)+/i, '').replace(/\s+/g, ' ').trim().toLowerCase();
+// The prefix may carry a dot: Lithuanian Outlook writes "Ats.:" / "Pers.:".
+const isReply = subject => /^\s*(re|ats|aw|sv)\.?\s*:/i.test(subject || '');
+const threadOf = s => String(s || '').replace(/^(\s*(re|fw|fwd|aw|sv|ats|pers)\.?\s*:|\s*[:\-–—]+)+/i, '').replace(/\s+/g, ' ').trim().toLowerCase();
 // The reply's own words: up to the sign-off, a disclaimer or the quoted email, whichever comes first.
 function ownText(body) {
   const lines = String(body || '').split(/\r?\n/);
@@ -250,7 +327,7 @@ const isWithdrawal = email => isReply(email.subject) && WITHDRAWN.test(ownText(e
 function cancelWithdrawn(email) {
   const thread = threadOf(email.subject);
   const done = [];
-  for (const day of [orderStore.daysAgo(0), orderStore.daysAgo(1)]) {
+  for (const day of orderStore.workDays()) {   // today, yesterday and later days (S64c)
     for (const o of orderStore.listOrders(day)) {
       if (orderStore.CLOSED_STATES.includes(o.state) || senderOf(o.email?.from) !== senderOf(email.from)) continue;
       if (threadOf(o.email?.subject) !== thread) continue;
@@ -273,7 +350,7 @@ function cancelWithdrawn(email) {
 function replaceSwappedTrucks(tracked, email) {
   const numbers = waybillNumbers(email.attachments);
   if (!tracked || !numbers.length) return;
-  for (const day of [orderStore.daysAgo(0), orderStore.daysAgo(1)]) {
+  for (const day of orderStore.workDays()) {   // today, yesterday and later days (S64c)
     for (const o of orderStore.listOrders(day)) {
       if (o.id === tracked.id || o.plateNorm === tracked.plateNorm || orderStore.CLOSED_STATES.includes(o.state)) continue;
       if ((o.createdAt || '') >= (tracked.createdAt || '')) continue;   // only an older truck is replaced
@@ -341,7 +418,10 @@ function correctMopGrade(tracked, subject) {
 // dispatch) and marks any today's-order plate found in the subject/body as done — except a
 // BULK order, where this email is only the gate-pass request (weight/PRK still to follow).
 async function markConfirmedPlatesDone() {
-  const orderPlates = todayOrderPlates();
+  // S64c: a truck of a later day whose dispatch email we sent already is closed by the terminal's
+  // copy like today's — only by a copy sent after our email went (another trip's never closes it).
+  const laterSent = orderStore.listFuture().filter(o => o.dispatchSent?.at && !o.bulk && ['drafted', 'submitted'].includes(o.state));
+  const orderPlates = [...todayOrderPlates(), ...laterSent.map(o => o.plate)];
   if (!orderPlates.length) return 0;
 
   // normalized plate part -> full order plate string ("MTV610//EP012")
@@ -372,6 +452,24 @@ async function markConfirmedPlatesDone() {
 
       let tracked = orderStore.activeOrderForPlate(full);
       if (tracked) tracked = orderStore.getOrder(tracked.id); // re-fetch after correction above
+      if (!tracked) {
+        const later = laterSent.find(o => o.plateNorm === normalizePlate(full));
+        if (later && email.date && new Date(email.date) >= new Date(later.dispatchSent.at)) {
+          orderStore.setState(later.id, 'done', { actor: 'terminal', detail: 'PRK confirmed by terminal@bpa.lt' });
+          marked.add(full);
+          console.log(`PRK confirmed by ${PRK_TERMINAL_SENDER}: marked ${full} (${later.id}, for ${orderStore.dateOf(later.id)}) done`);
+        }
+        if (later) continue;   // a plate only a later day's truck has: nothing of today's to mark
+      }
+      // An email sent before this order existed is about an earlier trip of the plate (owner,
+      // 2026-11-24: KTU519//FD377's 08:15 email closed its second trip of 15:23, and the KIPIS
+      // sync then deleted that trip's new draft 261124-006218-PRK).
+      // Compared with the truck's order email ("24.11 15:23", local time), not when PortSystem made
+      // the record: a colleague may file and send before the intake runs.
+      const rec = String(tracked?.email?.received || '').match(/^(\d{1,2})\.(\d{1,2})\s+(\d{1,2}):(\d{2})/);
+      const orderedAt = rec ? new Date(new Date().getFullYear(), +rec[2] - 1, +rec[1], +rec[3], +rec[4]) : null;
+      if (orderedAt && orderedAt > Date.now() + 86400000) orderedAt.setFullYear(orderedAt.getFullYear() - 1);   // a December email in January
+      if (tracked && email.date && orderedAt && new Date(email.date) < orderedAt) continue;
 
       if (tracked && tracked.bulk) {
         // Forward only (owner, 2026-11-12): the terminal's copy of the loading order is read again
@@ -419,6 +517,9 @@ async function pollAndProcessEmails({ max, query }) {
       console.warn('Cargo list refresh failed:', err.message);
     }
     await removeNotCheckRows();
+    // Our evening CMR batch emails ("RE: Release 273870") date the HELM stock lines (cmrBatches.js).
+    // Not awaited: it reads its own window of days and never holds up the truck orders.
+    require('../core/cmrBatches').scan();
     const emails = await fetchRecentEmails(max, query);
 
     // 1) Sender filter — notcheck ignored, unknown flagged. Collect the rest for extraction.
@@ -432,6 +533,14 @@ async function pollAndProcessEmails({ max, query }) {
       if (release) {
         results.push({ id: email.id, subject: email.subject, from: email.from, date: email.date, body: '', plates: [], driver: '', cargo: '',
           status: 'ignored', skipReason: `Release ${release.nr} recorded (${release.buyer}, ${release.product}, ${release.quantityKg / 1000} t)` });
+        continue;
+      }
+      // S67: the terminal never orders a truck — its mail is replies to our dispatch emails
+      // ("Pakrauta", a question about the quantity). Read as orders, KKT's "RE: … JUT146/PS119 …
+      // Pakrauta" replies of 2026-11-19 evening made three new trucks of trucks already loaded.
+      if (/@terminalas\.lt$/i.test(senderOf(email.from))) {
+        results.push({ id: email.id, subject: email.subject, from: email.from, date: email.date, body: '', plates: [], driver: '', cargo: '',
+          status: 'ignored', skipReason: 'From the terminal — a reply to a dispatch email, not a truck order' });
         continue;
       }
       const senderStatus = await classifySender(email.from);
@@ -479,7 +588,10 @@ async function pollAndProcessEmails({ max, query }) {
       for (const att of atts) {
         try {
           const text = await fetchAttachmentText(email.id, att.attachmentId, att.filename);
-          if (text.trim()) texts.push(text.trim());
+          // The same document attached more than once counts once (owner, 2026-11-20: EZV710//DJ700's
+          // email had Važtaraštis-89.pdf three times, byte for byte — summed to 75 600 kg).
+          if (text.trim() && !texts.includes(text.trim())) texts.push(text.trim());
+          else if (text.trim()) console.log(`Attachment ${att.filename} on "${email.subject}" is a copy of one already read — counted once`);
         } catch (err) {
           console.error(`PDF parse failed for ${att.filename}:`, err.message);
         }
@@ -696,9 +808,25 @@ async function pollAndProcessEmails({ max, query }) {
       const ext = extractions[k];
       const texts = email.attachmentTexts || [];
       if (!ext?.relevant || ext.orders.length !== 1 || ext.orders[0].bulk || texts.length < 2) return;
-      const weights = texts.map(waybillWeightKg);
+      // S66: one važtaraštis counts once — by its number ("KROVINIO VAŽTARAŠTIS JVKBP-1592"), else
+      // its whole text — however many times it is attached or forwarded.
+      const seen = new Set();
+      const unique = texts.filter(t => {
+        const no = (t.match(/VA[ŽZ]TARA[ŠS]TIS\s+([A-Z]{2,8}-\d{3,8})/i) || [])[1];
+        const key = no ? no.toUpperCase() : t;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      if (unique.length < 2) return;
+      const weights = unique.map(waybillWeightKg);
       if (weights.some(w => !w)) return;
       const sum = weights.reduce((a, b) => a + b, 0);
+      // S66: more than one truck carries is a wrong reading, never a truck's weight.
+      if (sum > MAX_TRUCK_KG) {
+        console.warn(`Weight: ${ext.orders[0].plates.join('/')} — ${weights.length} waybills add up to ${sum} kg, more than one truck carries (${MAX_TRUCK_KG} kg); not used`);
+        return;
+      }
       if (Number(ext.orders[0].weight) !== sum) {
         console.log(`Weight: ${ext.orders[0].plates.join('/')} has ${weights.length} waybills (${weights.join(' + ')} kg) — weight ${ext.orders[0].weight || 'none'} → ${sum}`);
         ext.orders[0].weight = sum;
@@ -768,15 +896,19 @@ async function pollAndProcessEmails({ max, query }) {
         // from the same company names a truck we already have, with more plates or another
         // trailer (we asked for the trailer, they sent it). That truck takes the new plates; its
         // PRK draft is corrected in KIPIS by the server. Never a truck already done / cancelled.
-        const day = !order.released && loadDay(order.plates, email);
-        if (day) {
-          console.log(`Load day: ${holdTruck(day, order, email)} ("${email.subject}")`);
-          heldPlates.push(`${plate} → ${day}`);
+        // S64c (owner, 2026-11-24: "make the loads in Tomorrow be as interactable as for Today"): a
+        // truck whose email gives a later day is an order of that day at once — its row in that
+        // day's Excel, its record in that day's file — so it is filed, emailed and printed like
+        // today's, and on its day it simply is one of today's. A follow-up email without a day
+        // about a truck of a later day (same company, a shared plate, nothing open today) belongs
+        // to that day too. Trucks still on the old waiting list come in through order.released.
+        const forDay = order.released ? null : (loadDay(order.plates, email) || laterDayFor(order.plates, email.from));
+        if (forDay) {
+          heldPlates.push(`${plate} → ${forDay}`);
           heldNow++;
-          continue;
         }
 
-        const fix = plateCorrectionFor(order.plates, email.from);
+        const fix = plateCorrectionFor(order.plates, email.from, forDay ? [forDay] : undefined);
         if (fix) {
           const r = applyPlateChange(fix.id, plate, { actor: 'email', why: `"${email.subject}"` });
           if (r.error) {
@@ -807,8 +939,9 @@ async function pollAndProcessEmails({ max, query }) {
             bulk:     order.bulk,
             sender:   email.from,
             received: formatReceived(email.date),
+            date:     forDay || undefined,
           });
-          if (saveResult.skipped) updateOrderCargo(plate, order.cargo, order.bulk ? '' : order.weight);
+          if (saveResult.skipped) updateOrderCargo(plate, order.cargo, order.bulk ? '' : order.weight, forDay || undefined);
           if (saveResult.saved) savedPlates.push(plate);
           else skippedPlates.push(plate);
 
@@ -826,7 +959,21 @@ async function pollAndProcessEmails({ max, query }) {
             messageId: email.id,
             subject:   email.subject,
             state:     isConfirmed(email.from) ? 'ready' : 'needs_human',
+            date:      forDay || undefined,
           });
+          if (tracked && forDay && !(tracked.history || []).some(h => /^for \d{4}-/.test(h.detail || ''))) {
+            orderStore.setState(tracked.id, tracked.state, { actor: 'intake', detail: `for ${forDay}: the email of ${formatReceived(email.date)} gives that day — an order of that day from now on` });
+            console.log(`Load day: ${plate} is an order of ${forDay} (${tracked.id}, "${email.subject}")`);
+          }
+          // A truck off the waiting list whose record of today was cancelled when it was sent to a
+          // later day (or taken to today twice) is that same truck again: open it, to be filed as
+          // normal (owner, 2026-11-24, KTU519//FD377 taken back to today: "now automatically
+          // marked as done. that wont do"). A done record is another trip and is left alone.
+          if (tracked && order.released && tracked.state === 'cancelled') {
+            const open = isConfirmed(email.from) ? 'ready' : 'needs_human';
+            orderStore.setState(tracked.id, open, { actor: 'operator', detail: `back on today's list from the waiting list (was for ${order.released.date}) — filed as normal` });
+            Object.assign(tracked, orderStore.getOrder(tracked.id));
+          }
           // ensureOrder no-ops on an existing key (e.g. this email got reprocessed after the
           // PDF-parsing fix) — make sure a freshly-extracted cargo/weight still lands on it.
           if (tracked && (!tracked.cargo || !tracked.weight)) {
@@ -837,10 +984,21 @@ async function pollAndProcessEmails({ max, query }) {
           }
           // S55: where it unloads — from the model, else a labelled place in the email / attachments.
           if (tracked && order.released && !(tracked.history || []).some(h => /waited for its day/.test(h.detail || ''))) {
-            orderStore.setState(tracked.id, tracked.state, { actor: 'intake', detail: `waited for its day: the email of ${formatReceived(email.date)} gives ${order.released.date}${order.released.changedFrom ? `; the sender changed ${order.released.changedFrom} to ${plate}` : ''}` });
+            orderStore.setState(tracked.id, tracked.state, { actor: 'intake', detail: order.released.fromYesterday
+              ? `waited for its day: taken from ${order.released.fromYesterday} to today by the operator (email of ${formatReceived(email.date)})`
+              : `waited for its day: the email of ${formatReceived(email.date)} gives ${order.released.date}${order.released.changedFrom ? `; the sender changed ${order.released.changedFrom} to ${plate}` : ''}` });
           }
           const unloading = order.unloading || deliveryFromText(`${stripHtml(email.body || '')}\n${email.attachmentText || ''}`);
           if (tracked && unloading) orderStore.setUnloading(tracked.id, unloading);
+          // Taken to today with its PRK still a draft (owner, 2026-11-24): today's order carries
+          // that same draft and waits for Pateikti — no second PRK is filed.
+          const carriedPrk = order.released?.prk;
+          if (tracked && carriedPrk?.number && !tracked.docs?.PRK?.number) {
+            orderStore.attachDocument(tracked.id, { type: 'PRK', number: carriedPrk.number, status: carriedPrk.status || 'Ruošiamas' }, { actor: 'operator' });
+            if (order.released.loadsFrom && !tracked.loadsFrom) orderStore.setLoadsFrom(tracked.id, order.released.loadsFrom);
+            orderStore.setState(tracked.id, 'drafted', { actor: 'operator', detail: `PRK draft saved (Saugoti): ${carriedPrk.number} — carried from ${order.released.fromYesterday || order.released.from} with it; waiting for Pateikti` });
+            if (!orderStore.isFuture(tracked.id)) require('../core/doneTracker').markDone(plate);
+          }
           // Only a confirmed sender's email may replace another truck (senders are spoofable).
           if (tracked && isConfirmed(email.from)) replaceSwappedTrucks(tracked, email);
         } catch (err) {
@@ -854,7 +1012,7 @@ async function pollAndProcessEmails({ max, query }) {
       if (result.status !== 'error') {
         if (savedPlates.length)        result.status = 'saved';
         else if (skippedPlates.length) { result.status = 'skipped'; result.skipReason = 'Plates already in Excel'; }
-        else if (heldPlates.length)    { result.status = 'scheduled'; result.skipReason = `Waits for its day: ${heldPlates.join(', ')}`; }
+        else if (heldPlates.length)    { result.status = 'scheduled'; result.skipReason = `For a later day: ${heldPlates.join(', ')}`; }
       }
     }
 
@@ -923,7 +1081,11 @@ router.get('/emails', async (req, res) => {
 
 // GET /gmail/last — the last check
 router.get('/last', (req, res) => res.json({ ...(lastCheck || {}),
-  waiting: loadHeld().map(h => ({ plate: h.plate, date: h.date })).sort((a, b) => a.date.localeCompare(b.date)),
+  // The dashboard's Tomorrow tab shows these as trucks (owner, 2026-11-18), so a card's details too.
+  waiting: loadHeld().map(h => ({ plate: h.plate, date: h.date, cargo: h.order?.cargo || '', weight: h.order?.weight || '',
+    bulk: !!h.order?.bulk, driver: h.order?.driver || '', sender: h.email?.from || '',
+    company: require('../core/senderCompanies').deriveCompany(h.email?.from || ''), subject: h.email?.subject || '' }))
+    .sort((a, b) => a.date.localeCompare(b.date)),
   unread: unreadNow() }));
 
 // POST /gmail/held/today { plate } — the operator takes a waiting truck onto today's list
@@ -938,6 +1100,47 @@ router.post('/held/today', (req, res) => {
   res.json({ ok: true });
 });
 
+// POST /gmail/yesterday/today { id } — a truck of yesterday that had no PRK and calls today
+// (owner, 2026-11-20: "From yesterday" tab). It goes on the waiting list for today with its email,
+// and the next mail check takes it through today's intake — today's Excel, order and auto-filing —
+// exactly as a truck held for its day. Yesterday's record is cancelled, so it is listed once.
+router.post('/yesterday/today', async (req, res) => {
+  const o = orderStore.getOrder(String(req.body?.id || ''));
+  const date = o && orderStore.dateOf(o.id);
+  if (!o || date !== orderStore.daysAgo(1)) return res.status(404).json({ error: 'Not a truck of yesterday.' });
+  if (orderStore.CLOSED_STATES.includes(o.state)) return res.json({ error: `${o.plate} is already ${o.state}.` });
+  // A PRK still Ruošiamas (a draft, not submitted) may go too (owner, 2026-11-24, MEO429//ZN345:
+  // "move it to today before completing it, so that it logs correctly"). Today's filing then finds
+  // that draft in KIPIS's PRK list (server.js listedPrkFor) and adopts it — no second PRK.
+  const prkDraft = o.docs?.PRK?.number && o.state === 'drafted' && /ruošiamas/i.test(o.docs.PRK.status || '');
+  if (o.docs?.PRK?.number && !prkDraft) return res.json({ error: `${o.plate} has PRK ${o.docs.PRK.number} — use its buttons here instead.` });
+  if (o.email?.from === 'KIPIS') return res.json({ error: `${o.plate} came from KIPIS — it has no email to take to today.` });
+  const { findByMessageId } = require('../core/emailCache');
+  let mail = findByMessageId(o.email?.messageId, date);
+  if (!mail && /^\d+$/.test(String(o.email?.messageId || ''))) {
+    try { const m = await fetchMessage(o.email.messageId); mail = m && { ...m, messageId: m.id }; } catch { /* below */ }
+  }
+  if (!mail) return res.json({ error: `The email of ${o.plate} is not stored any more — add it to today by hand.` });
+  const { excelRow } = require('../core/dispatchEmail');
+  const row = excelRow(date, o.plateNorm) || {};
+  const order = {
+    plates: String(o.plate).split(/\/+/).filter(Boolean), driver: row.Driver || '', cargo: o.cargo || '',
+    weight: o.weight || '', bulk: !!o.bulk, unloading: o.unloading || '',
+  };
+  const email = { id: String(mail.messageId || mail.id || o.email.messageId), from: mail.from || o.email.from, subject: mail.subject || o.email.subject,
+    date: mail.date || '', body: mail.body || '', attachments: mail.attachments || [], attachmentText: '' };
+  const held = loadHeld().filter(h => squash(h.plate) !== squash(o.plate));
+  held.push({ date: todayString(), plate: order.plates.join('//'), order, email, heldAt: new Date().toISOString(), fromYesterday: o.id,
+    // The draft's loading data goes with it (vessel, lot, owner, gross kg): the dispatch email,
+    // the terminal's routing and the weight checks read it (MLL365//RZ815, 2026-11-26: today's
+    // record had the draft but no vessel).
+    ...(prkDraft ? { prk: { number: o.docs.PRK.number, status: o.docs.PRK.status }, loadsFrom: o.loadsFrom || null } : {}) });
+  saveHeld(held);
+  orderStore.setState(o.id, 'cancelled', { actor: 'operator', detail: `taken to today (${todayString()}) — it called; ${prkDraft ? `its PRK draft ${o.docs.PRK.number} goes with it` : "filed again through today's intake"}` });
+  console.log(`From yesterday: ${o.plate} (${o.id}) taken to today by the operator — on today's list at the next mail check`);
+  res.json({ ok: true });
+});
+
 module.exports = router;
 module.exports.checkMail = checkMail;
 module.exports.cancelForWaybill = cancelForWaybill;
@@ -947,3 +1150,4 @@ module.exports.cancelWithdrawn = cancelWithdrawn;
 module.exports.loadDay = loadDay;
 module.exports.newPart = newPart;
 module.exports.holdTruck = holdTruck;
+module.exports.laterDayFor = laterDayFor;

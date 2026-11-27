@@ -186,4 +186,8 @@ function extractAll(text, subject = '') {
   };
 }
 
-module.exports = { extractAll, extractPlatePairs, extractPlates, extractDriver, extractCargo, extractIsBulk, extractWeight, waybillWeightKg, bareTonnesKg, stripHtml };
+// The most one truck carries, net (owner, 2026-11-20: "more than 29k should be immediately marked
+// as false if it's a single truck"). A bigger figure is a wrong reading, never a truck's weight.
+const MAX_TRUCK_KG = 29000;
+
+module.exports = { extractAll, extractPlatePairs, extractPlates, extractDriver, extractCargo, extractIsBulk, extractWeight, waybillWeightKg, bareTonnesKg, stripHtml, MAX_TRUCK_KG };

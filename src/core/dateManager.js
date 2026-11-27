@@ -15,4 +15,9 @@ function todayFilePath() {
   return path.join(DATA_DIR, `${todayString()}_orders.xlsx`);
 }
 
-module.exports = { todayString, todayFilePath };
+// A given day's orders file (YYYY-MM-DD) — a truck for a later day has its row in that day's file.
+function filePathFor(date) {
+  return date ? path.join(DATA_DIR, `${date}_orders.xlsx`) : todayFilePath();
+}
+
+module.exports = { todayString, todayFilePath, filePathFor };

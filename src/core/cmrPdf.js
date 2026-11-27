@@ -12,6 +12,14 @@
 //     out of its box;
 //   - the printed labels are one small size on one leading, and are fitted to their column;
 //   - three line weights: W_FRAME (boxes), W_BOX (columns inside a box), W_RULE (writing lines).
+// Lines (owner, 2026-11-19: "uneven and messy"):
+//   - a box's writing lines are evenly spaced and its last row is the box's own frame — no
+//     writing line runs a few px above a frame (that read as a double line);
+//   - side-by-side boxes put their writing lines at the same heights (3 and 17);
+//   - all lines are solid black (grey was halftoned by laser printers into broken lines) and
+//     snapped to a quarter point, so equal lines come out equally thick;
+//   - empty lines inside a party's block are closed up; a long address wraps onto the next row
+//     instead of shrinking the whole box.
 const fs = require('fs');
 const { PDFDocument, rgb } = require('pdf-lib');
 const fontkit = require('@pdf-lib/fontkit');
@@ -32,7 +40,8 @@ const FONT_DIR = process.env.CMR_FONT_DIR || 'C:\\Windows\\Fonts';
 const SIZE = 9.5, MIN_SIZE = 7;              // typed values (pt)
 const LBL = 5.3, LBL_LEAD = 8.5;             // printed labels: size (pt), line to line (px)
 const PAD = 18, RISE = 5, GAP = 8;           // value inset, baseline above its rule, right margin (px)
-const W_FRAME = 0.9, W_BOX = 0.6, W_RULE = 0.35;
+const W_FRAME = 0.9, W_BOX = 0.6, W_RULE = 0.3;
+const SNAP = v => Math.round(v * 4) / 4;      // quarter point
 
 const clean = s => String(s ?? '').replace(/\s+/g, ' ').trim();
 
@@ -45,8 +54,8 @@ async function fonts(pdf) {
 }
 
 function painter(page, f) {
-  const line = (x1, y1, x2, y2, w = W_BOX, color = INK) => page.drawLine({ start: { x: X(x1), y: Y(y1) }, end: { x: X(x2), y: Y(y2) }, thickness: w, color });
-  const rule = (x1, x2, y) => line(x1, y, x2, y, W_RULE, GREY);
+  const line = (x1, y1, x2, y2, w = W_BOX, color = INK) => page.drawLine({ start: { x: SNAP(X(x1)), y: SNAP(Y(y1)) }, end: { x: SNAP(X(x2)), y: SNAP(Y(y2)) }, thickness: w, color });
+  const rule = (x1, x2, y) => line(x1, y, x2, y, W_RULE);
   const widthOf = (s, size, bold) => (bold ? f.bold : f.reg).widthOfTextAtSize(s, size);
   // One line of text. maxPx: the room it has — a line longer than that is set smaller to fit.
   const text = (s, x, y, { size = SIZE, bold = false, color = INK, align = 'left', maxPx } = {}) => {
@@ -126,9 +135,15 @@ async function buildCmr(data) {
 
   // ── Box 1: sender ────────────────────────────────────────────────────────
   label('1', 'Siuntėjas (pavadinimas, adresas, šalis)', 'Sender (name, address, country)', L + 6, 40);
-  const four = y0 => [0, 20, 40, 60].map(d => y0 + d);
-  for (const y of four(79)) rule(L + 4, MID - 4, y);
-  block(data.sender, L + PAD, four(79 - RISE), HALF);
+  // n rows evenly spaced down to the box's bottom frame; the last row is that frame (not ruled).
+  const rowsTo = (bottom, n, pitch = 21) => Array.from({ length: n }, (_, i) => bottom - (n - 1 - i) * pitch);
+  const ruled = (ys, x1, x2) => ys.slice(0, -1).forEach(y => rule(x1, x2, y));
+  const up = ys => ys.map(y => y - RISE);
+  // A party's lines with the empty ones in between closed up.
+  const party = a => (a || []).map(clean).filter(Boolean);
+  const rows1 = rowsTo(145, 4);
+  ruled(rows1, L + 4, MID - 4);
+  block(party(data.sender), L + PAD, up(rows1), HALF);
   frame(L, 145, R, 145);
 
   // ── Title and the convention text ────────────────────────────────────────
@@ -145,41 +160,53 @@ async function buildCmr(data) {
 
   // ── Box 2: consignee · Box 16: carrier ───────────────────────────────────
   label('2', 'Gavėjas (pavadinimas, adresas, šalis)', 'Consignee (name, address, country)', L + 6, 145);
-  for (const y of four(185)) rule(L + 4, MID - 4, y);
-  block(data.consignee, L + PAD, four(185 - RISE), HALF);
+  const rows2 = rowsTo(255, 4);
+  ruled(rows2, L + 4, MID - 4);
+  block(party(data.consignee), L + PAD, up(rows2), HALF);
   label('16', 'Vežėjas (pavadinimas, adresas, šalis)', 'Carrier (name, address, country)', MID + 10, 145);
-  for (const y of four(185)) rule(MID + 4, R - 4, y);
-  block(data.carrier, MID + PAD, four(185 - RISE), R - MID - PAD - GAP);
+  ruled(rows2, MID + 4, R - 4);
+  block(party(data.carrier), MID + PAD, up(rows2), R - MID - PAD - GAP);
   frame(L, 255, R, 255);
 
   // ── Box 3: place of delivery · Box 17: successive carriers ──────────────
   label('3', 'Krovinio iškrovimo vieta', 'Place of delivery of the goods', L + 6, 255);
-  const rows3 = [297, 316, 336];
+  // Place, address, extra: an address too long for its row runs on to the extra row when that is
+  // free, so the box keeps the normal size.
+  const TAG_ROOM = MID - TAGGED - GAP;
+  const placeRows = ({ place, address, extra } = {}) => {
+    const a = clean(address);
+    if (!clean(extra) && a && fit([[a, TAG_ROOM]], { min: 0 }) < SIZE) {
+      const w = wrap(a, TAG_ROOM);
+      if (w.length === 2) return [place, w[0], w[1]];
+    }
+    return [place, address, extra];
+  };
+  const rows3 = rowsTo(345, 3);
   text('Vieta/Place', L + 4, rows3[0] - RISE, { size: 6.2 });
   text('Šalis/Country', L + 4, rows3[1] - RISE, { size: 6.2 });
-  for (const y of rows3) rule(L + 4, MID - 4, y);
-  block([data.delivery?.place, data.delivery?.address, data.delivery?.extra], TAGGED, rows3.map(y => y - RISE), MID - TAGGED - GAP);
+  ruled(rows3, L + 4, MID - 4);
+  block(placeRows(data.delivery), TAGGED, up(rows3), TAG_ROOM);
   label('17', 'Sekantis vežėjas (pavadinimas, adresas, šalis)', 'Successive carriers (name, address, country)', MID + 10, 255);
-  for (const y of [...rows3, 355]) rule(MID + 4, R - 4, y);
-  block(data.successive, MID + PAD, rows3.map(y => y - RISE), R - MID - PAD - GAP);
+  for (const y of rows3) rule(MID + 4, R - 4, y);
+  block(data.successive, MID + PAD, up(rows3), R - MID - PAD - GAP);
   frame(L, 345, MID, 345);
 
   // ── Box 4: place and date of taking over ────────────────────────────────
   label('4', 'Krovinio pakrovimo vieta ir data', 'Place and date of taking over the goods', L + 6, 345);
-  const rows4 = [387, 406, 425];
+  const rows4 = rowsTo(430, 3);
   text('Vieta/Place', L + 4, rows4[0] - RISE, { size: 6.2 });
   text('Šalis/Country', L + 4, rows4[1] - RISE, { size: 6.2 });
   text('Data/Date', L + 4, rows4[2] - RISE, { size: 6.2 });
-  for (const y of rows4) rule(L + 4, MID - 4, y);
-  block([data.loading?.place, data.loading?.address, data.loading?.date], TAGGED, rows4.map(y => y - RISE), MID - TAGGED - GAP);
+  ruled(rows4, L + 4, MID - 4);
+  block([data.loading?.place, data.loading?.address, data.loading?.date], TAGGED, up(rows4), TAG_ROOM);
   frame(L, 430, MID, 430);
 
   // ── Box 18: carrier's reservations ──────────────────────────────────────
   frame(MID, 372, R, 372);
   label('18', 'Vežėjo sąlygos ir pastabos', 'Carrier\'s reservations and observations', MID + 10, 372);
-  const rows18 = [414, 432, 450];
-  for (const y of rows18) rule(MID + 4, R - 4, y);
-  block(data.reservations, MID + PAD, rows18.map(y => y - RISE), R - MID - PAD - GAP);
+  const rows18 = rowsTo(466, 3, 20);
+  ruled(rows18, MID + 4, R - 4);
+  block(data.reservations, MID + PAD, up(rows18), R - MID - PAD - GAP);
 
   // ── Box 5: documents attached ───────────────────────────────────────────
   label('5', 'Pridedami dokumentai', 'Documents attached', L + 6, 430);
@@ -202,7 +229,8 @@ async function buildCmr(data) {
   // First line "40 big bags NPK TRĄŠOS": the count goes under box 6, the kind of goods — and
   // every line after it — starts at one edge under box 7. A line too long for the column runs
   // on to the next row.
-  const ROW0 = 542, PITCH = 18, ROWS = 13, DESC = 200;
+  // 13 rows, the last one on the box's bottom frame (765); every row above it is ruled.
+  const ROWS = 13, ROW0 = 530, PITCH = (765 - ROW0) / (ROWS - 1), DESC = 200;
   const rowY = i => ROW0 + i * PITCH - RISE;
   const goods = (data.goods || []).map(g => clean(g.text ?? g)).filter(Boolean);
   // A first line that is only a number (a bulk load's release, "282211") is the mark: it goes
@@ -210,14 +238,35 @@ async function buildCmr(data) {
   const pk = goods[0] && (goods[0].match(/^(\d+\s+big\s+bags?)\s*[-–]?\s*(.*)$/i) || (goods.length > 1 && goods[0].match(/^(\d[\d\-]{3,})()$/)));
   const desc = (pk ? [pk[2], ...goods.slice(1)] : goods).filter(Boolean)
     .flatMap(s => wrap(s, 578 - DESC - GAP)).slice(0, ROWS);
-  for (let k = Math.max(desc.length, 3); k < ROWS; k++) rule(L + 4, R - 4, ROW0 + k * PITCH);
+  for (let k = 0; k < ROWS - 1; k++) rule(L + 4, R - 4, ROW0 + k * PITCH);
   // The big grey CMR mark, as on the printed form
   page.drawEllipse({ x: X(468), y: Y(634), xScale: X(132), yScale: X(52), borderColor: MARK, borderWidth: 9 });
   text('CMR', 468, 664, { size: 64, bold: true, color: MARK, align: 'center' });
-  if (pk) text(pk[1], L + PAD, rowY(0), { maxPx: DESC - L - PAD - GAP });
-  desc.forEach((s, i) => text(s, DESC, rowY(i), { maxPx: 578 - DESC - GAP }));
-  text(data.statNo, 628, rowY(0), { align: 'center', maxPx: 100 - GAP });
-  text(kgText(data.grossKg), 728, rowY(0), { align: 'center', maxPx: 100 - GAP });
+  // A truck over two releases (owner, 2026-11-27), laid out as the office's Avilda CMR DJ2711-1
+  // (GZA184/ID436): per release its number on a row of its own under box 6, then the goods line
+  // from the left edge with box 10 and its weight in box 11 on that row; after the last one a
+  // dashed line over boxes 6–9 and "VISO :" with the total in box 11.
+  const weights = (data.weights || []).filter(w => w && (clean(w.release) || clean(w.kg)));
+  if (weights.length) {
+    const lines = (pk && !pk[2] ? goods.slice(1) : goods).flatMap(s => wrap(s, 578 - L - PAD - GAP));
+    let row = 0;
+    for (const w of weights) {
+      if (row + 1 + Math.max(1, lines.length) > ROWS - 1) break;
+      text(clean(w.release), L + PAD, rowY(row++), { maxPx: 578 - L - PAD - GAP });
+      text(data.statNo, 628, rowY(row), { align: 'center', maxPx: 100 - GAP });
+      text(kgText(w.kg), 728, rowY(row), { align: 'center', maxPx: 100 - GAP });
+      for (const s of lines.length ? lines : ['']) text(s, L + PAD, rowY(row++), { maxPx: 578 - L - PAD - GAP });
+    }
+    const dashY = ROW0 + (row - 1) * PITCH + 3;
+    page.drawLine({ start: { x: X(L + 4), y: Y(dashY) }, end: { x: X(578 - 4), y: Y(dashY) }, thickness: 0.6, color: INK, dashArray: [2.5, 1.5] });
+    text('VISO :', 390, rowY(row), { align: 'right', maxPx: 120 });
+    text(kgText(data.grossKg), 728, rowY(row), { align: 'center', maxPx: 100 - GAP });
+  } else {
+    if (pk) text(pk[1], L + PAD, rowY(0), { maxPx: DESC - L - PAD - GAP });
+    desc.forEach((s, i) => text(s, DESC, rowY(i), { maxPx: 578 - DESC - GAP }));
+    text(data.statNo, 628, rowY(0), { align: 'center', maxPx: 100 - GAP });
+    text(kgText(data.grossKg), 728, rowY(0), { align: 'center', maxPx: 100 - GAP });
+  }
   text(data.volume, 823, rowY(0), { align: 'center', maxPx: R - 778 - GAP });
   frame(L, 765, R, 765);
 
@@ -225,11 +274,10 @@ async function buildCmr(data) {
   pair('Klasė', 'Class', L + 4, 771, { size: 5 }); pair('Skaičius', 'Number', 172, 771, { size: 5 });
   pair('Raidė', 'Letter', 280, 771, { size: 5 }); pair('Sutartis', '(ADR)', 412, 771, { size: 5 });
   label('13', 'Siuntėjo nurodymai (muitinės ir kita informacija)', 'Sender\'s instructions (custom\'s and another information)', L + 6, 781);
-  const rows13 = [834, 854, 873];
+  const rows13 = [826, 847, 868];
   for (const y of rows13) rule(L + 4, MID - 4, y);
-  block(data.instructions, L + PAD, rows13.map(y => y - RISE), HALF);
-  pair('Pareikštoji krovinio vertė', 'Stated value of the goods', L + 4, 886);
-  rule(L + 4, MID - 4, 915);
+  block(data.instructions, L + PAD, up(rows13), HALF);
+  pair('Pareikštoji krovinio vertė', 'Stated value of the goods', L + 4, 881);   // written on the frame (925)
 
   // ── Box 19: to be paid by ───────────────────────────────────────────────
   frame(MID, 781, R, 781); frame(MID, 781, MID, 925);
@@ -252,19 +300,18 @@ async function buildCmr(data) {
   label('14', 'Grąžinimas', 'Restitution', L + 6, 925);
   frame(L, 945, R, 945);
   label('15', 'Apmokėjimo sąlygos', 'Instructions as to payment for carriage', L + 6, 945);
-  frame(MID, 945, MID, 985);
+  frame(MID, 945, MID, 1008);
   label('20', 'Ypatingos suderintos sąlygos', 'Special agreements', MID + 10, 945);
-  block([data.special], MID + PAD, [985 - RISE], R - MID - PAD - GAP);
-  rule(L + 4, R - 4, 985); rule(L + 4, R - 4, 1003);
+  block([data.special], MID + PAD, [987 - RISE], R - MID - PAD - GAP);
+  rule(L + 4, MID - 4, 987); rule(MID + 4, R - 4, 987);
   frame(L, 1008, R, 1008);
 
   // ── Boxes 21–24: signatures ─────────────────────────────────────────────
   label('21', 'Surašyta', 'Established in', L + 6, 1010);
-  text(data.establishedIn, 172, 1029 - RISE, { maxPx: 315 - 172 });
+  text(data.establishedIn, 172, 1034 - RISE, { maxPx: 315 - 172 });
   pair('Data', 'on', 322, 1018);
-  text(data.date, 345, 1029 - RISE, { maxPx: 470 - 345 });
-  rule(165, 315, 1029); rule(340, 470, 1029);
-  line(L, 1034, 618, 1034);
+  text(data.date, 345, 1034 - RISE, { maxPx: 470 - 345 });
+  line(L, 1034, 618, 1034);                    // box 21's values are written on this line
   frame(618, 1008, 618, 1125);
   label('24', 'Krovinys gautas', 'Goods received', 626, 1010);
   pair('Data', 'Date', 780, 1018);

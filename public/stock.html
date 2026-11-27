@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HELM stock · PortSystem</title>
+  <link rel="stylesheet" href="/ui.css" />
+  <script src="/i18n.js"></script>
+  <style>
+    .st-main { max-width: 1240px; margin: 0 auto; padding: 18px 20px 60px; display: flex; flex-direction: column; gap: 16px; }
+    .st-main > section { padding: 16px 18px; }
+    .st-main h2 { font: 700 22px var(--display); margin-bottom: 2px; }
+    .hint { font-size: 13px; color: var(--steel); max-width: 820px; }
+    .err { color: var(--red); }
+    .st-main button, .st-main a.btn { font: 600 13px var(--body); padding: 6px 12px; border-radius: 6px; border: 1px solid var(--blue); background: var(--blue); color: #fff; cursor: pointer; text-decoration: none; display: inline-block; }
+    .st-main button:hover { background: #183F82; }
+    .st-main button.plain { background: transparent; border-color: transparent; color: var(--steel); padding: 2px 6px; }
+    .st-main button.plain:hover { color: var(--blue); background: transparent; }
+    .st-main button.danger:hover { color: var(--red); }
+    .st-main select, .st-main input { width: auto; padding: 4px 6px; font-size: 13px; }
+    .head-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .head-row .spacer { flex: 1; }
+    .block { border: 1px solid var(--hair); border-left: 4px solid var(--blue); border-radius: var(--radius); padding: 10px 14px; margin-top: 12px; background: var(--paper); }
+    .block-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+    .block-head b { font: 700 19px var(--display); text-transform: uppercase; letter-spacing: 0.02em; }
+    .block-head .meta { color: var(--steel); font-size: 13px; }
+    .figs { display: flex; gap: 22px; font-size: 13px; margin: 6px 0; flex-wrap: wrap; }
+    .figs span b { font-family: var(--mono); }
+    .figs .left b { color: var(--blue); font-size: 15px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    td, th { padding: 4px 5px; border-top: 1px solid var(--hair-2); text-align: left; vertical-align: middle; white-space: nowrap; }
+    th { font-weight: 600; color: var(--steel); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; border-top: 0; }
+    td.num, th.num { text-align: right; font-family: var(--mono); }
+    tr.new td { background: var(--green-2); }
+    tr.deleted td input { text-decoration: line-through; opacity: 0.45; }
+    td input { width: 100%; min-width: 60px; }
+    .pending { border-left: 4px solid var(--yellow); }
+    .table-wrap { overflow-x: auto; }
+    form.add { display: grid; grid-template-columns: repeat(4, minmax(160px, 1fr)); gap: 8px 12px; margin-top: 10px; }
+    form.add label { font-size: 12px; color: var(--steel); display: flex; flex-direction: column; gap: 2px; }
+    form.add input { width: 100%; }
+    details summary { cursor: pointer; font: 700 18px var(--display); }
+  </style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">Truck desk <small>BPA · PortSystem</small></div>
+  <nav><a href="/">Trucks</a><a href="/lots.html" data-i18n="nav.lots">Lots &amp; owners</a><a href="/stock.html" class="on">HELM stock</a><a href="/cmr.html" data-i18n="nav.cmr">CMR register</a><a href="/log.html" data-i18n="nav.log">Truck log</a></nav>
+</header>
+
+<main class="st-main">
+  <section class="card">
+    <div class="head-row">
+      <div>
+        <h2>HELM AG stock report</h2>
+        <div class="hint">What came in and went out <b>by documents</b>, per vessel / B/L / product / packing. The amount on site may differ.
+          A Helm truck adds its line here when it is marked Done; a truck taken back out of Done loses it again.</div>
+        <div class="hint" id="src"></div>
+      </div>
+      <div class="spacer"></div>
+      <a class="btn" href="/helm-stock/export.xlsx">Download Excel</a>
+    </div>
+    <div id="msg" class="err"></div>
+  </section>
+
+  <section class="card pending" id="pendingCard" hidden>
+    <h2>Trucks waiting for a block</h2>
+    <div class="hint">Done trucks the system could not put on a block by itself. Pick the block (and the net weight) and press Add, or <i>Not Helm</i> if the truck is not Helm cargo.</div>
+    <div class="table-wrap"><table id="pending"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>In stock now</h2>
+    <div class="hint" id="totals"></div>
+    <div id="active"></div>
+  </section>
+
+  <section class="card">
+    <h2>Releases</h2>
+    <div class="hint">Per release: the quantity handed over and what is left by documents (every line whose Contract No. is the release).</div>
+    <div class="table-wrap"><table id="releases"></table></div>
+  </section>
+
+  <section class="card">
+    <details>
+      <summary>New arrival</summary>
+      <div class="hint">One block per vessel + B/L + product + packing (as the ARRVL row in the Excel). Bags: give Qtty and the net/gross are worked out from the capacity, e.g. <code>(600/601 kg) BB</code>.</div>
+      <form class="add" id="addForm">
+        <label>M/V *<input name="vessel" required></label>
+        <label>Discharged *<input name="discharged" type="date" required></label>
+        <label>B/L<input name="bl"></label>
+        <label>Product code<input name="productCode"></label>
+        <label>Product Name *<input name="product" required></label>
+        <label>CD<input name="cd" placeholder="IM4000"></label>
+        <label>CDNr.<input name="cdNr"></label>
+        <label>Capacity *<input name="capacity" list="caps" required></label>
+        <label>Qtty (bags)<input name="qtty" type="number"></label>
+        <label>Gross kg<input name="gross" type="number"></label>
+        <label>Netto kg<input name="netto" type="number"></label>
+        <label>Declared kg (col. M)<input name="m" type="number"></label>
+        <label>Storage place<input name="place" placeholder="RORO / KKT 5 sand."></label>
+        <label>&nbsp;<button type="submit">Add arrival</button></label>
+      </form>
+      <datalist id="caps"><option value="BULK"><option value="(600/601 kg) BB"><option value="(500/501 kg) BB"><option value="OFF-SPEC."></datalist>
+    </details>
+  </section>
+
+  <section class="card">
+    <details id="closedBox">
+      <summary>Closed blocks</summary>
+      <div class="table-wrap"><table id="closed"></table></div>
+    </details>
+  </section>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const kg = n => (Number(n) || 0).toLocaleString('lt-LT');
+const t = n => ((Number(n) || 0) / 1000).toLocaleString('lt-LT', { maximumFractionDigits: 3 });
+let data = null;
+const showAll = new Set();
+const editing = new Set();
+
+async function post(url, body) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if (j.status !== 'ok') throw new Error(j.message || 'failed');
+  return j;
+}
+async function act(fn) {
+  $('#msg').textContent = '';
+  try { await fn(); await load(); } catch (e) { $('#msg').textContent = e.message; }
+}
+
+async function load() {
+  data = await (await fetch('/helm-stock/data')).json();
+  if (!data.imported) { $('#msg').textContent = 'The ledger is not imported yet.'; return; }
+  $('#src').textContent = `Imported from ${data.importedFrom} on ${data.importedAt.slice(0, 10)}.`;
+  renderPending(); renderActive(); renderReleases(); renderClosed();
+}
+
+function blockLabel(b) { return `${b.vessel} · ${b.product} · ${b.capacity}${b.place ? ' · ' + b.place : ''} (${t(b.balance.netto)} t left)`; }
+
+function renderPending() {
+  const p = data.pending || [];
+  $('#pendingCard').hidden = !p.length;
+  $('#pending').innerHTML = '<tr><th>Truck</th><th>Cargo</th><th>Why</th><th>Block</th><th class="num">Net kg</th><th></th></tr>' + p.map(x => {
+    const cands = data.active.filter(b => x.candidates.includes(b.id));
+    const others = data.active.filter(b => !x.candidates.includes(b.id));
+    const opts = [...cands, ...others].map(b => `<option value="${b.id}">${esc(blockLabel(b))}</option>`).join('');
+    return `<tr data-order="${esc(x.orderId)}"><td><b>${esc(x.plate)}</b><br><small>${esc(x.orderId)}</small></td><td>${esc(x.cargo)}${x.bulk ? ' (bulk)' : ''}</td><td>${esc(x.reason)}</td>
+      <td><select class="blk">${opts}</select></td><td class="num"><input class="net" type="number" value="${esc(x.draft.netKg || '')}" style="width:90px"></td>
+      <td><button class="assign">Add</button> <button class="plain danger dismiss">Not Helm</button></td></tr>`;
+  }).join('');
+}
+
+const LINE_COLS = [['date', 'Loading date'], ['qtty', 'Qtty', 1], ['gross', 'Gross', 1], ['netto', 'Netto', 1], ['plate', 'Wagon/ Truck'], ['customer', 'Customer'], ['contract', 'Contract No.'], ['consignment', 'Consignment'], ['whs', 'WHS'], ['tipas', 'Tipas'], ['note', 'Note']];
+
+const editVal = (x, k) => String(k === 'date' ? (x.date || '') : (x[k] ?? ''));
+
+function lineRow(b, x, edit) {
+  if (edit) return `<tr data-block="${b.id}" data-line="${x.id}">${LINE_COLS.map(([k, , n]) => `<td><input data-k="${k}" ${n ? 'type="number"' : k === 'date' ? 'type="date"' : ''} value="${esc(editVal(x, k))}"></td>`).join('')}
+    <td><button class="plain danger del-mark" title="Delete this line when you save">✕</button></td></tr>`;
+  // A Done line's date is provisional until its release's CMR batch email is found (cmrBatches.js).
+  const dateNote = k => k !== 'date' || x.source !== 'done' ? ''
+    : x.cmr ? ` <span class="meta" title="CMR sent to Helm ${esc(x.cmr.sent)}${x.doneDate ? ` — marked Done ${esc(x.doneDate)}` : ''}">✓ CMR</span>`
+    : x.dateManual ? '' : ` <span class="meta" title="Its CMR has not been emailed yet — the date follows the release's CMR email">CMR not sent</span>`;
+  const cell = ([k, , n]) => `<td class="${n ? 'num' : ''}">${n ? kg(x[k]) : esc(k === 'date' ? (x.date || x.dateText || '') : x[k])}${dateNote(k)}</td>`;
+  return `<tr data-block="${b.id}" data-line="${x.id}" class="${x.source === 'done' ? 'new' : ''}">${LINE_COLS.map(cell).join('')}</tr>`;
+}
+
+function renderActive() {
+  const tot = data.active.reduce((s, b) => ({ q: s.q + b.balance.qtty, n: s.n + b.balance.netto }), { q: 0, n: 0 });
+  $('#totals').innerHTML = `${data.active.length} active blocks · <b>${kg(tot.n)} kg</b> net · ${kg(tot.q)} bags. Green lines were added by PortSystem.`;
+  $('#active').innerHTML = data.active.map(b => {
+    const out = { q: b.lines.reduce((s, x) => s + (+x.qtty || 0), 0), n: b.lines.reduce((s, x) => s + (+x.netto || 0), 0) };
+    const lines = showAll.has(b.id) ? b.lines : b.lines.slice(-10);
+    const ed = editing.has(b.id);
+    return `<div class="block" data-block="${b.id}">
+      <div class="block-head"><b>${esc(b.vessel)}</b><span>${esc(b.product)}</span><span class="meta">${esc(b.capacity)} · B/L ${esc(b.bl)} · discharged ${esc(b.discharged)}</span>
+        <span class="meta">Place: <input class="place" value="${esc(b.place)}" style="width:120px"></span>
+        <span style="flex:1"></span>${ed ? '<button class="save-block">Save</button> <button class="plain cancel-block">Cancel</button>' : '<button class="plain edit-block">Edit</button>'}<button class="plain close-block">Close block</button></div>
+      <div class="figs"><span>Arrived <b>${kg(b.arrival.netto)}</b> kg${b.arrival.qtty ? ` / ${kg(b.arrival.qtty)} bags` : ''}</span><span>Out <b>${kg(out.n)}</b> kg · ${b.lineCount} trucks</span>
+        <span class="left">Left <b>${kg(b.balance.netto)}</b> kg${b.balance.qtty ? ` / ${kg(b.balance.qtty)} bags` : ''}</span></div>
+      <div class="table-wrap"><table><tr>${LINE_COLS.map(([, h, n]) => `<th class="${n ? 'num' : ''}">${h}</th>`).join('')}${ed ? '<th>Delete</th>' : ''}</tr>${lines.map(x => lineRow(b, x, ed)).join('')}</table></div>
+      ${b.lines.length > 10 ? `<button class="plain toggle">${showAll.has(b.id) ? 'Show last 10' : `Show all ${b.lines.length}`}</button>` : ''}
+    </div>`;
+  }).join('');
+}
+
+function renderReleases() {
+  $('#releases').innerHTML = '<tr><th>Gavėjas</th><th>Release</th><th>Produktas</th><th>Laivas</th><th class="num">Perduota</th><th class="num">Out</th><th class="num">Likutis b.b.</th><th class="num">Likutis Netto</th></tr>' +
+    data.releases.map(r => `<tr><td>${esc(r.buyer)}</td><td>${esc(r.release)}${r.fromBook ? ' <small>(email)</small>' : ''}</td><td>${esc(r.product)}</td><td>${esc(r.vessel)}</td><td class="num">${kg(r.quantityKg)}</td><td class="num">${kg(r.takenKg)}</td><td class="num">${esc(r.leftBB)}</td><td class="num">${kg(r.leftNetto)}</td></tr>`).join('');
+}
+
+function renderClosed() {
+  $('#closed').innerHTML = '<tr><th>M/V</th><th>Discharged</th><th>Product</th><th>Capacity</th><th class="num">Arrived</th><th class="num">Left</th><th class="num">Trucks</th><th></th></tr>' +
+    [...data.closed].reverse().map(b => `<tr data-block="${b.id}"><td>${esc(b.vessel)}</td><td>${esc(b.discharged)}</td><td>${esc(b.product)}</td><td>${esc(b.capacity)}</td><td class="num">${kg(b.arrival.netto)}</td><td class="num">${kg(b.balance.netto)}</td><td class="num">${b.lineCount}</td><td><button class="plain reopen">Reopen</button></td></tr>`).join('');
+}
+
+document.addEventListener('click', e => {
+  const el = e.target;
+  const tr = el.closest('tr'), blockEl = el.closest('[data-block]');
+  if (el.classList.contains('assign')) act(() => post('/helm-stock/assign', { orderId: tr.dataset.order, blockId: tr.querySelector('.blk').value, netKg: tr.querySelector('.net').value }));
+  else if (el.classList.contains('dismiss')) act(() => post('/helm-stock/dismiss', { orderId: tr.dataset.order }));
+  else if (el.classList.contains('toggle')) { const id = blockEl.dataset.block; showAll.has(id) ? showAll.delete(id) : showAll.add(id); renderActive(); }
+  else if (el.classList.contains('close-block')) { if (confirm('Close this block? It leaves "In stock now" (its lines stay).')) act(() => post('/helm-stock/block/update', { id: blockEl.dataset.block, active: false })); }
+  else if (el.classList.contains('reopen')) act(() => post('/helm-stock/block/update', { id: tr.dataset.block, active: true }));
+  else if (el.classList.contains('edit-block')) { editing.add(blockEl.dataset.block); renderActive(); }
+  else if (el.classList.contains('cancel-block')) { editing.delete(blockEl.dataset.block); renderActive(); }
+  else if (el.classList.contains('del-mark')) { tr.classList.toggle('deleted'); el.textContent = tr.classList.contains('deleted') ? 'Undo' : '✕'; }
+  else if (el.classList.contains('save-block')) {
+    const id = blockEl.dataset.block, b = data.active.find(x => x.id === id);
+    const rows = [...blockEl.querySelectorAll('tr[data-line]')];
+    const dels = rows.filter(r => r.classList.contains('deleted'));
+    if (dels.length && !confirm(`Delete ${dels.length} line(s) from the stock report?`)) return;
+    act(async () => {
+      for (const r of rows) {
+        const lineId = r.dataset.line;
+        if (r.classList.contains('deleted')) { await post('/helm-stock/line/delete', { blockId: id, lineId }); continue; }
+        const x = b.lines.find(l => l.id === lineId), fields = {};
+        r.querySelectorAll('input[data-k]').forEach(i => { const k = i.dataset.k; if (k === 'date' && !i.value) return; if (i.value !== editVal(x, k)) fields[k] = i.value; });
+        if (Object.keys(fields).length) await post('/helm-stock/line/update', { blockId: id, lineId, fields });
+      }
+      editing.delete(id);
+    });
+  }
+});
+document.addEventListener('change', e => {
+  if (e.target.classList.contains('place')) act(() => post('/helm-stock/block/update', { id: e.target.closest('[data-block]').dataset.block, place: e.target.value }));
+});
+$('#addForm').addEventListener('submit', e => {
+  e.preventDefault();
+  const body = Object.fromEntries(new FormData(e.target));
+  act(async () => { await post('/helm-stock/block/add', body); e.target.reset(); });
+});
+load();
+</script>
+</body>
+</html>
