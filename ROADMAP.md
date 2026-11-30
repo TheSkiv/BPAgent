@@ -1335,6 +1335,54 @@ Send and the KIPIS MFA code.
   prompt also names this layout. Checked on both emails (24 000 kg) and across the 727 cached
   emails (the bare-number rule speaks in 95, agreeing with the written weight where there is one).
   Not yet seen on a new email.
+- [~] **S74. A hand-filed PRK gives the truck its weight — 2026-11-30 (owner: DBG222//TU222 "is
+  already done by another user by hand. Did it grab the weights?").** It did not: the KIPIS sync
+  found the colleague's 261130-001406-PRK (Patvirtintas) and closed the order (`recordExistingPrk`
+  keeps only number + status); the order kept no weight and its HELM stock waiting entry had
+  0 kg. Now, for a PRK a person filed (no "PRK draft saved" for it) once it is Pateiktas or later,
+  its PDF is read (`src/core/prkFacts.js`: "Bendras krovinių svoris Bruto", consignment lot(s),
+  vessel, customs document) — the PDF already fetched for printing, or fetched for this, also after
+  a restart or for a truck already printed. `orderStore.setPrkFacts` keeps it on the order
+  (`prkFacts`, once per PRK number): bulk → weight, gross and loaded kg when empty; bagged → only an
+  empty gross; a different weight already there is noted, not changed. `helmStock.pendingFromPrk`
+  gives the truck's waiting stock entry the weight (bulk) and narrows its blocks to the one whose
+  customs document matches — within the product's own blocks, since one declaration covers every
+  product of a ship (ADAROSE: 5 blocks on 26LTLU900036A764R3). Adding the line stays the operator's
+  click: the release, customer and contract are not on the PRK. DBG222 done by hand with the new
+  code: 23 840 kg, entry on ADAROSE DAP 18-46 (b6780). **Not live until the server restarts** (it
+  was not restarted: KIPIS was logged in and a restart needs the MFA code). Not yet seen on a new
+  hand-filed PRK.
+- [x] **S75. The daily cleanup leaves a done truck done — 2026-11-30 (owner: "yes, fix it").**
+  WPR8554V//KN460PF (2026-11-26-001): our draft 261126-001488-PRK stayed Ruošiamas, a person
+  marked the order done on 27.11, and the daily cleanup on 30.11 deleted the draft (right, Rule 7)
+  and then set the order done → cancelled, which took its HELM stock line (24 000 kg HEINZ urea)
+  away. `deleteOurDraft` cancelled every order whose draft it deleted unless called as "finished".
+  Now an order already `done` stays done; its draft still goes, with the "filed on another PRK"
+  reason. WPR8554V itself is still cancelled: whether it was loaded is not on record (no dispatch
+  email, CMR or other PRK) — the owner to say; back to done restores its stock line.
+- [~] **S76. A truck moved to a later day was filed twice — 2026-11-30 (owner: "bau52524 IS DONE
+  TWICE IN kipis").** BAU52524//BAURA27: Friday's draft 261127-004516-PRK (order 2026-11-27-015)
+  was left on the Friday record when S64d's hand fix cancelled it for Monday — not handed on
+  (`handedOnDraft` needs "taken to … PRK draft … goes with it"). Monday's order 2026-11-30-001 was
+  filed at once (S64c) and `listedPrkFor` skipped 004516 as "another trip's" PRK → second draft
+  261127-006674-PRK. Today a person submitted 004516 (Patvirtintas); the sync did not see it,
+  because `workDays()` takes the *calendar* yesterday (Sunday), so Friday's orders drop out on a
+  Monday. The dashboard kept showing 006674 waiting for Pateikti. **Fixed by hand (owner: "yes, do
+  that"):** 2026-11-30-001 takes 004516 (Patvirtintas → submitted, on to Email); the Friday record
+  is marked as having handed 004516 on; our 006674 deleted (Šalinti, `POST /prk/delete`, audited).
+  WGM8627V//WOS0660A had the same pair; a colleague's 261130-005049-PRK closed it and the sync
+  deleted our 006680; Friday's 261127-004518-PRK not checked (the Tuesday cleanup takes it if still
+  Ruošiamas). **Code fixed (owner: "yes, fix both"):** (1) `handOnDraftOfSameEmail`
+  (gmailRoute.js), run on every intake order: an order without a PRK whose same email + plate sits
+  on another day's record (drafted, or cancelled for the move) with PortSystem's own Ruošiamas
+  draft takes that draft (drafted, "PRK draft saved … carried from …") and the old record is closed
+  "taken to <day> — its PRK draft … goes with it" (`handedOnDraft`), before auto-filing can run.
+  Dry run with stubbed writes on WGM8627V: its Monday order would have taken 004518. (2)
+  `orderStore.previousDays()`: every day from the calendar yesterday back to the last working day
+  ([Sun, Sat, Fri] on a Monday); used by `workDays()`, `pendingReleaseKg`, the "From yesterday" tab
+  (`splitYesterday`, its take-to-today route, the `carried` mark) and the plate-correction /
+  later-day lookups. On a Monday Friday's open trucks now show under "From yesterday" and the KIPIS
+  sync follows them again. Live since the 15:00 restart; not yet seen on a new moved truck.
 - [~] **S72. One CMR over two releases — 2026-11-27 (owner: "when we have a release ending and a
   new one beginning like now with UHB Agro releases, we need to finish the first release and add
   the second one all in the same CMR. So put two weights and mark each by release number").

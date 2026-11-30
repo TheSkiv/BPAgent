@@ -131,7 +131,7 @@ function futureDays() {
 }
 const listFuture = () => futureDays().flatMap(d => listOrders(d));
 // The days whose trucks are still worked on: today, yesterday, and every later day with orders.
-const workDays = () => [todayString(), daysAgo(1), ...futureDays()];
+const workDays = () => [todayString(), ...previousDays(), ...futureDays()];
 const isFuture = id => (dateOf(id) || '') > todayString();
 
 // S57 (owner, 2026-11-13): the operator corrects the plates in the truck's window — the email gave
@@ -462,13 +462,47 @@ function setPrkPdfFetched(id, number, { date } = {}) {
   return order;
 }
 
+// What the PDF of a PRK a person filed says (prkFacts.js): kept on the order, once per PRK number.
+// A bulk truck's loaded weight is the PRK's gross (bulk has no bags), the same as an operator's
+// loaded weight. A bagged truck keeps its email's bags; only an empty gross is filled. A weight
+// already on the order that differs is left as it is and noted in the history.
+function setPrkFacts(id, number, facts, { date } = {}) {
+  date = date || dateOf(id);
+  const db    = load(date);
+  const order = db.orders.find(o => o.id === id);
+  if (!order) return null;
+  order.prkFacts = { number, ...facts, at: new Date().toISOString() };
+  const kg = facts.grossKg;
+  const where = [facts.vessels.join(', '), facts.lots.join(', ')].filter(Boolean).join(', lot ');
+  if (!kg) {
+    logHistory(order, 'kipis', 'fields', `PRK ${number}: no total gross weight found in its PDF — enter the weight by hand`);
+  } else if (order.bulk) {
+    const had = Number(order.loadedKg || order.weight) || 0;
+    if (!had) {
+      order.weight = String(kg);
+      order.grossWeight = String(kg);
+      order.loadedKg = kg;
+      logHistory(order, 'kipis', 'fields', `loaded weight ${kg} kg — from PRK ${number}${where ? ` (${where})` : ''}`);
+    } else if (had !== kg) {
+      logHistory(order, 'kipis', 'fields', `PRK ${number} says ${kg} kg gross, the order has ${had} kg — not changed`);
+    }
+  } else if (!(Number(order.grossWeight) > 0)) {
+    order.grossWeight = String(kg);
+    logHistory(order, 'kipis', 'fields', `gross weight ${kg} kg — from PRK ${number}${where ? ` (${where})` : ''}`);
+  } else if (Number(order.grossWeight) !== kg) {
+    logHistory(order, 'kipis', 'fields', `PRK ${number} says ${kg} kg gross, the order has ${order.grossWeight} kg — not changed`);
+  }
+  save(db, date);
+  return order;
+}
+
 // Gross kg of PortSystem drafts filed against a release and not yet done — today's and
 // yesterday's orders (a PRK is for today or tomorrow). Once an order is done its truck is loaded
 // and the release list's "left" takes it off itself.
 function pendingReleaseKg(releaseKey) {
   if (!releaseKey) return 0;
   let kg = 0;
-  for (const date of [daysAgo(0), daysAgo(1)]) {
+  for (const date of [daysAgo(0), ...previousDays()]) {
     for (const o of load(date).orders) {
       if (o.state === 'drafted' && o.loadsFrom?.releaseKey === releaseKey) kg += Number(o.loadsFrom.grossKg) || 0;
     }
@@ -482,6 +516,16 @@ function daysAgo(days) {
   const d = new Date();
   d.setDate(d.getDate() - days);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+// "Yesterday": every day from the calendar yesterday back to the last working day, newest first —
+// [yesterday] Tuesday to Friday, [Sun, Sat, Fri] on a Monday (owner, 2026-11-30: on Monday the
+// calendar yesterday was Sunday, Friday's trucks dropped out of the KIPIS sync, and Friday's
+// BAU52524 draft was submitted unseen). A weekend day with orders still counts.
+function previousDays() {
+  const last = workdaysAgo(1), out = [];
+  for (let i = 1; i <= 7; i++) { const d = daysAgo(i); out.push(d); if (d <= last) break; }
+  return out;
 }
 
 // A local calendar date `days` working days (Mon–Fri) before today. The daily cleanup counts in
@@ -676,7 +720,7 @@ module.exports = {
   ensureOrder, listOrders, getOrder, findByPlate, activeOrderForPlate,
   setState, attachDocument, syncFromExcel, queueAndDone, normalizePlate,
   pendingConfirmations, approveOrder, rejectOrder, applyToMessage, applyToSender,
-  nextReadyNonBulk, updateOrderFields, setUnloading, changePlate, plateAmendResult, markWeightAmend, weightAmendResult, prkNumbersFiled, supersedeDraft, setOurDraftStatus, setLoadsFrom, pendingReleaseKg, setDispatchSent, setPrkPdfFetched,
+  nextReadyNonBulk, updateOrderFields, setUnloading, changePlate, plateAmendResult, markWeightAmend, weightAmendResult, prkNumbersFiled, supersedeDraft, setOurDraftStatus, setLoadsFrom, pendingReleaseKg, setDispatchSent, setPrkPdfFetched, setPrkFacts,
   markFailure, requeue, AUTO_RETRY_LIMIT, dateOf, daysAgo, setPrinted, isFileable, missingForPrk, setLoadedWeight,
-  futureDays, listFuture, workDays, isFuture, handedOnDraft,
+  futureDays, listFuture, workDays, previousDays, isFuture, handedOnDraft,
 };

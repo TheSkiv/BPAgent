@@ -124,6 +124,10 @@ async function deleteOurDraft(page, number, ours, by, { finished = false } = {})
   ours = ours || orderStore.prkNumbersFiled();
   const o = ours.get(number);
   if (!o) throw new Error(`${number} was not saved by PortSystem — not deleted (RULES.md Rule 7)`);
+  // A truck a person already closed as done keeps that (owner, 2026-11-30: WPR8554V//KN460PF,
+  // marked done by hand on 27.11, was cancelled by the daily cleanup on 30.11 and lost its HELM
+  // stock line). Its draft still goes — it was not used — but the order is left as it is.
+  if (o.state === 'done') finished = true;
   try {
     // superseded (S41): a colleague's PRK replaced it — the order carries theirs and never moves here.
     const r = await deleteDraft(page, number, finished || o.superseded ? REASON_FINISHED : REASON);
@@ -143,7 +147,7 @@ async function deleteOurDraft(page, number, ours, by, { finished = false } = {})
 // (never truncated — readFullPrkList re-queries past the row cap), keeps the drafts PortSystem
 // itself saved for orders 2+ working days old (orderStore.prkNumbersFiled — a person's draft is never on
 // that list; today's and yesterday's are not on it either), and deletes them one by one. Each
-// deletion is logged and closes its order. The first failure stops the sweep: the page may be
+// deletion is logged and cancels its order (one already done stays done). The first failure stops the sweep: the page may be
 // in an unknown state.
 // minAgeDays: 2 for the automatic daily run; the operator's "Run now" passes 0 — today's unused
 // drafts too (operator, 2026-11-10). Other people's drafts are never on the list either way.

@@ -366,6 +366,39 @@ function assignPending(orderId, blockId, netKg) {
   save(l);
 }
 
+// A truck filed by hand waits on the stock page (recordDone) with no weight. Its PRK's PDF
+// (prkFacts.js) gives the gross — the net too for bulk — and its customs document, which names the
+// block (cdNr). The waiting entry takes both; adding the line stays the operator's click (whose
+// release it is, the customer and the contract, are not on the PRK). Bagged: the weight is noted,
+// not turned into a net (the bag tare is the block's).
+function pendingFromPrk(order, facts) {
+  const l = load();
+  if (!l || !order || !facts) return null;
+  const p = l.pending.find(x => x.orderId === order.id);
+  if (!p) return null;
+  const notes = [];
+  if (facts.grossKg && order.bulk && !num(p.draft.netKg)) {
+    p.draft.netKg = facts.grossKg;
+    notes.push(`${facts.grossKg} kg`);
+  }
+  // One customs declaration covers every product of a ship (ADAROSE: MAP, DAP and TSP blocks all
+  // on 26LTLU900036A764R3), so it narrows the product's own candidates — it never adds blocks.
+  const sameCd = b => (facts.customsDocs || []).includes(String(b.cdNr || '').trim());
+  const byCd = (facts.customsDocs || []).length
+    ? activeBlocks(l).filter(b => p.candidates.includes(b.id) && sameCd(b))
+    : [];
+  if (byCd.length) {
+    p.candidates = byCd.map(b => b.id);
+    if (!p.vessel) p.vessel = byCd[0].vessel || '';
+    notes.push(`block ${byCd.map(b => `${b.vessel} ${b.product}`).join(' / ')} by its customs document`);
+  }
+  if (!notes.length) return null;
+  p.reason = `filed outside PortSystem — PRK ${order.docs?.PRK?.number || ''} gives ${notes.join(', ')}; check the release and add it`;
+  save(l);
+  console.log(`HELM stock: ${order.plate} waiting entry — ${notes.join(', ')} (from its PRK)`);
+  return p;
+}
+
 function dismissPending(orderId) {
   const l = mustLoad();
   l.pending = l.pending.filter(x => x.orderId !== orderId);
@@ -474,7 +507,7 @@ function releaseBalances(l) {
 }
 
 module.exports = {
-  HEADER, LEDGER_PATH, load, save, importWorkbook, recordDone, unrecordDone, followCmr, assignPending, dismissPending,
+  HEADER, LEDGER_PATH, load, save, importWorkbook, recordDone, unrecordDone, followCmr, assignPending, dismissPending, pendingFromPrk,
   updateLine, deleteLine, addBlock, updateBlock, summary, blockLines, balanceOf, bagOf, isBulk, releaseBalances,
 };
 

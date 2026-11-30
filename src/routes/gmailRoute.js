@@ -23,7 +23,7 @@ const { applyPlateChange } = require('../core/plateChange');
 // shares a plate with it, names more plates or a different trailer — never fewer (a reply that
 // only mentions the tractor changes nothing). More than one candidate → not sure, none.
 // days: where to look — today and yesterday, or the later day a truck's email gives.
-function plateCorrectionFor(plates, from, days = [orderStore.daysAgo(0), orderStore.daysAgo(1)]) {
+function plateCorrectionFor(plates, from, days = [orderStore.daysAgo(0), ...orderStore.previousDays()]) {
   const dom = s => ((String(s || '').match(/<([^>]+)>/) || [, s || ''])[1].split('@')[1] || '').trim().toLowerCase();
   const norm = p => String(p).replace(/[^\p{L}\d]/gu, '').toLowerCase();
   const mine = plates.map(norm).filter(Boolean);
@@ -50,9 +50,41 @@ function laterDayFor(plates, from) {
   if (!d || !mine.length) return null;
   const about = o => !orderStore.CLOSED_STATES.includes(o.state) && dom(o.email?.from) === d
     && String(o.plate || '').split(/\/+/).map(norm).some(p => mine.includes(p));
-  if ([orderStore.daysAgo(0), orderStore.daysAgo(1)].some(day => orderStore.listOrders(day).some(about))) return null;
+  if ([orderStore.daysAgo(0), ...orderStore.previousDays()].some(day => orderStore.listOrders(day).some(about))) return null;
   const days = [...new Set(orderStore.listFuture().filter(about).map(o => orderStore.dateOf(o.id)))];
   return days.length === 1 ? days[0] : null;
+}
+
+// The same truck, from the same email, on another day's record that still has PortSystem's own
+// Ruošiamas draft: that draft is this order's — no second PRK (owner, 2026-11-30: BAU52524//BAURA27
+// was moved from Friday to Monday, Friday's draft 261127-004516-PRK stayed on the cancelled Friday
+// record, Monday's order was filed again as 261127-006674-PRK, and both stood in KIPIS). The order
+// takes the draft as "taken to today" does; the old record is closed with the note handedOnDraft
+// reads, so the filing check (listedPrkFor) and the sync follow the draft to this order.
+// A record already submitted or done is another matter — left alone.
+function handOnDraftOfSameEmail(tracked) {
+  if (tracked.docs?.PRK?.number || !['ready', 'needs_human', 'received', 'failed'].includes(tracked.state)) return null;
+  const msg = String(tracked.email?.messageId || '');
+  const day = orderStore.dateOf(tracked.id);
+  if (!msg) return null;
+  const ourDraft = o => {
+    const n = o.docs?.PRK?.number;
+    return !!n && /^ruošiamas/i.test(o.docs.PRK.status || '')
+      && (o.history || []).some(h => /PRK draft saved/.test(h.detail || '') && (h.detail || '').includes(n));
+  };
+  const from = orderStore.workDays().filter(d => d !== day).flatMap(d => orderStore.listOrders(d)).find(o =>
+    o.plateNorm === tracked.plateNorm && String(o.email?.messageId || '') === msg
+    && ['drafted', 'cancelled'].includes(o.state) && ourDraft(o) && !orderStore.handedOnDraft(o));
+  if (!from) return null;
+  const n = from.docs.PRK.number;
+  orderStore.attachDocument(tracked.id, { type: 'PRK', number: n, status: from.docs.PRK.status || 'Ruošiamas' }, { actor: 'intake' });
+  if (from.loadsFrom && !tracked.loadsFrom) orderStore.setLoadsFrom(tracked.id, from.loadsFrom);
+  orderStore.setState(tracked.id, 'drafted', { actor: 'intake', detail: `PRK draft saved (Saugoti): ${n} — carried from ${from.id} with it (same email); waiting for Pateikti` });
+  orderStore.setState(from.id, 'cancelled', { actor: 'intake', detail: `taken to ${day} (${tracked.id}) — its PRK draft ${n} goes with it` });
+  if (!orderStore.isFuture(tracked.id)) require('../core/doneTracker').markDone(tracked.plate);
+  console.log(`Load day: ${tracked.plate} — draft ${n} carried from ${from.id} to ${tracked.id}; no second PRK`);
+  Object.assign(tracked, orderStore.getOrder(tracked.id));
+  return n;
 }
 
 // AI email extraction is the active path; set AI_EXTRACT=false to fall back to the (paused)
@@ -965,6 +997,7 @@ async function pollAndProcessEmails({ max, query }) {
             orderStore.setState(tracked.id, tracked.state, { actor: 'intake', detail: `for ${forDay}: the email of ${formatReceived(email.date)} gives that day — an order of that day from now on` });
             console.log(`Load day: ${plate} is an order of ${forDay} (${tracked.id}, "${email.subject}")`);
           }
+          if (tracked) handOnDraftOfSameEmail(tracked);
           // A truck off the waiting list whose record of today was cancelled when it was sent to a
           // later day (or taken to today twice) is that same truck again: open it, to be filed as
           // normal (owner, 2026-11-24, KTU519//FD377 taken back to today: "now automatically
@@ -1107,7 +1140,7 @@ router.post('/held/today', (req, res) => {
 router.post('/yesterday/today', async (req, res) => {
   const o = orderStore.getOrder(String(req.body?.id || ''));
   const date = o && orderStore.dateOf(o.id);
-  if (!o || date !== orderStore.daysAgo(1)) return res.status(404).json({ error: 'Not a truck of yesterday.' });
+  if (!o || !orderStore.previousDays().includes(date)) return res.status(404).json({ error: 'Not a truck of yesterday.' });
   if (orderStore.CLOSED_STATES.includes(o.state)) return res.json({ error: `${o.plate} is already ${o.state}.` });
   // A PRK still Ruošiamas (a draft, not submitted) may go too (owner, 2026-11-24, MEO429//ZN345:
   // "move it to today before completing it, so that it logs correctly"). Today's filing then finds
@@ -1148,6 +1181,7 @@ module.exports.isCancelledWaybill = isCancelledWaybill;
 module.exports.isWithdrawal = isWithdrawal;
 module.exports.cancelWithdrawn = cancelWithdrawn;
 module.exports.loadDay = loadDay;
+module.exports.handOnDraftOfSameEmail = handOnDraftOfSameEmail;
 module.exports.newPart = newPart;
 module.exports.holdTruck = holdTruck;
 module.exports.laterDayFor = laterDayFor;

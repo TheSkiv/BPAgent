@@ -259,7 +259,7 @@ app.get('/pipeline', (req, res) => {
       lastFailure: o.lastFailure || null,
       plateAmend: o.plateAmend || null,   // S59: a PRK draft waiting for / failing its plate correction
       weightAmend: o.weightAmend || null, // S62: the same for a corrected weight
-      carried: orderStore.dateOf(o.id) === orderStore.daysAgo(1),
+      carried: orderStore.previousDays().includes(orderStore.dateOf(o.id)),
       forToday: o.forToday || '',
       vessel: o.loadsFrom?.vessel || '',
       // The last thing that happened to the order — the dashboard shows it as the reason a truck
@@ -623,6 +623,7 @@ async function syncWithKipis(reason, automatic, quietMs) {
     // sync has just seen leave Ruošiamas is fetched in the same turn — not on a later tick that
     // waits for a quiet KIPIS window, and also after the dashboard's button (it fetched nothing).
     const recent = orderStore.workDays().flatMap(d => orderStore.listOrders(d));
+    await factsFromKeptPdfs(recent);
     const waitingPdfs = recent.filter(o => needsPrkPdf(o) && pdfDue(o)).slice(0, 5);
     if (waitingPdfs.length) await fetchPdfs(page, waitingPdfs);
     // S41 (owner, 2026-11-12): our drafts a colleague's PRK made unnecessary are deleted here, by
@@ -925,9 +926,41 @@ const inShift = () => { const h = new Date().getHours(); return h >= AUTO_FILE_H
 // Send until the PRK is printed; bulk (no PRK in its email): fetched once the check sees the PRK
 // Pateiktas or any later status. Still memory only (D10); after a restart Print fetches it again.
 const prkPrinted = o => !!o.printedAt || (o.printedParts || []).includes('prk');
+// A PRK a person filed (not one this system saved) whose PDF has not been read for its weight yet
+// (owner, 2026-11-30: DBG222//TU222 went done on a colleague's PRK with no weight recorded).
+const prkMadeByPerson = o => {
+  const n = o.docs?.PRK?.number;
+  return !!n && !(o.history || []).some(h => /PRK draft saved/.test(h.detail || '') && (h.detail || '').includes(n));
+};
+function needsPrkFacts(o) {
+  const number = o.docs?.PRK?.number;
+  if (!number || o.prkFacts?.number === number || o.state === 'cancelled' || !prkMadeByPerson(o)) return false;
+  const status = String(o.docs.PRK.status || '');
+  return kipisSync.PRK_SUBMITTED.test(status) || kipisSync.PRK_LOADED.test(status);
+}
+// Its weight, lot and customs document go on the order and on the truck's waiting stock entry.
+async function readPrkFacts(o, buffer) {
+  const number = o.docs.PRK.number;
+  try {
+    const facts = await require('./core/prkFacts').factsFromPdf(buffer);
+    const order = orderStore.setPrkFacts(o.id, number, facts);
+    console.log(`PRK ${number} (${o.plate}, made by a person): ${facts.grossKg ? `${facts.grossKg} kg gross` : 'no total weight found'}${facts.lots.length ? `, lot ${facts.lots.join(', ')}` : ''}`);
+    try { helmStock.pendingFromPrk(order, facts); } catch (err) { console.warn(`HELM stock: ${o.plate} waiting entry not updated from PRK ${number}: ${err.message}`); }
+  } catch (err) {
+    console.error(`Reading PRK ${number}'s PDF (${o.plate}) failed:`, err.message);
+  }
+}
+// PDFs already in memory need no KIPIS: read them straight away.
+async function factsFromKeptPdfs(orders) {
+  for (const o of orders) {
+    const pdf = dispatchPdfs.get(o.id);
+    if (pdf && pdf.number === o.docs?.PRK?.number && needsPrkFacts(o)) await readPrkFacts(o, pdf.buffer);
+  }
+}
 function needsPrkPdf(o) {
   const number = o.docs?.PRK?.number;
   if (!number || dispatchPdfs.get(o.id)?.number === number) return false;
+  if (needsPrkFacts(o)) return true;   // even after a restart, or a truck already printed
   // S68: the mark stops a restart from fetching every PDF again — except a bagged truck still
   // waiting for its email: its PDF is needed for Send (after a restart it was missing).
   if (o.prkPdfFetched === number && (o.bulk || o.state !== 'submitted' || o.dispatchSent)) return false;
@@ -960,6 +993,7 @@ const pdfDue = o => {
 
 async function prepareDispatches() {
   const recent = orderStore.workDays().flatMap(d => orderStore.listOrders(d));
+  await factsFromKeptPdfs(recent);
   dropPrintedPdfs(recent);
   const waiting = recent.filter(o => needsPrkPdf(o) && pdfDue(o)).slice(0, 3);
   if (!waiting.length || await autoBlocked(AFTER_PATEIKTI_QUIET_MS)) return;   // the operator has just pressed Pateikti: a short wait is enough
@@ -979,6 +1013,7 @@ async function fetchPdfs(page, waiting) {
         dispatchPdfs.set(o.id, { number, filename: pdf.filename, buffer: pdf.buffer });
         orderStore.setPrkPdfFetched(o.id, number);
         pdfFailures.delete(number);
+        if (needsPrkFacts(o)) await readPrkFacts(o, pdf.buffer);
         console.log(o.bulk
           ? `PRK ready to print: ${o.plate} ${number} (${o.docs.PRK.status}; PDF in memory)`
           : `Dispatch email ready: ${o.plate} ${number} (PDF in memory, for Send and for printing)`);

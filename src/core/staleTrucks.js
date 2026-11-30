@@ -64,12 +64,14 @@ function forTodayReason(o, date, now) {
 const isCarried = o => (['drafted', 'submitted'].includes(o.state) && o.docs?.PRK?.number) || o.state === 'to_print';
 
 // Yesterday's open trucks, split: { date, carried: [...], leftover: [...] }.
+// "Yesterday" is every day back to the last working day (Friday's trucks on a Monday).
 function splitYesterday(now = new Date()) {
-  const date = orderStore.daysAgo(1);
+  const days = orderStore.previousDays();
+  const date = days[days.length - 1];
   const carried = [], leftover = [];
-  for (const o of orderStore.listOrders(date)) {
+  for (const day of days) for (const o of orderStore.listOrders(day)) {
     if (orderStore.CLOSED_STATES.includes(o.state)) continue;
-    const why = isCarried(o) ? forTodayReason(o, date, now) : '';
+    const why = isCarried(o) ? forTodayReason(o, day, now) : '';
     if (why) carried.push({ ...o, forToday: why });
     else leftover.push(o);
   }
