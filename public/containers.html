@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Containers · PortSystem</title>
+  <link rel="stylesheet" href="/ui.css" />
+  <script src="/i18n.js"></script>
+  <style>
+    .ct-main { max-width: 1280px; margin: 0 auto; padding: 18px 20px 60px; display: flex; flex-direction: column; gap: 14px; }
+    .ct-main h2 { font: 700 22px var(--display); margin-bottom: 2px; }
+    .hint { font-size: 13px; color: var(--steel); }
+    .err { color: var(--red); }
+    .ct-main button, .ct-main a.btn { font: 600 13px var(--body); padding: 5px 11px; border-radius: 6px; border: 1px solid var(--blue); background: var(--blue); color: #fff; cursor: pointer; text-decoration: none; display: inline-block; }
+    .ct-main button:hover { background: #183F82; }
+    .ct-main button.plain { background: transparent; border-color: var(--hair); color: var(--ink, #222); }
+    .ct-main button.plain:hover { border-color: var(--blue); color: var(--blue); }
+    .ct-main button:disabled { opacity: .5; cursor: wait; }
+    .ct-main input, .ct-main textarea { padding: 4px 6px; font-size: 13px; }
+    .head-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .spacer { flex: 1; }
+    .bl { border: 1px solid var(--hair); border-left: 5px solid var(--blue); border-radius: var(--radius); background: var(--paper); }
+    .bl.needs { border-left-color: var(--yellow); }
+    .bl.late { border-left-color: var(--red); }
+    .bl.done { border-left-color: var(--green); opacity: .75; }
+    .bl > summary { list-style: none; cursor: pointer; padding: 10px 14px; display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; }
+    .bl > summary::-webkit-details-marker { display: none; }
+    .bl > summary b { font: 700 19px var(--display); letter-spacing: .02em; }
+    .meta { color: var(--steel); font-size: 13px; }
+    .tag { font-size: 12px; padding: 1px 7px; border-radius: 10px; background: var(--hair-2, #eee); }
+    .tag.red { background: var(--red); color: #fff; }
+    .tag.y { background: var(--yellow); }
+    .tag.g { background: var(--green-2, #dfd); }
+    .body { padding: 4px 14px 14px; display: grid; gap: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 8px 14px; }
+    .grid label { font-size: 12px; color: var(--steel); display: flex; flex-direction: column; gap: 2px; }
+    .grid textarea { min-height: 62px; font-family: var(--body); }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    td, th { padding: 5px 6px; border-top: 1px solid var(--hair-2, #eee); text-align: left; vertical-align: top; }
+    th { font-weight: 600; color: var(--steel); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; border-top: 0; }
+    td input { width: 100%; min-width: 70px; }
+    tr.late td { background: #fde8e8; }
+    tr.cdone td { color: var(--steel); }
+    .mono { font-family: var(--mono); }
+    .next { font-weight: 600; }
+    .next.needs { color: #8a5a00; }
+    .next.late { color: var(--red); }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .files a { display: inline-block; margin: 2px 10px 2px 0; font-size: 13px; }
+    .hist { font-size: 12px; color: var(--steel); max-height: 160px; overflow: auto; }
+    .sec h3 { font: 700 15px var(--display); margin: 2px 0 4px; text-transform: uppercase; letter-spacing: .03em; }
+    .modal { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; align-items: center; justify-content: center; z-index: 20; }
+    .modal.open { display: flex; }
+    .modal .box { background: #fff; border-radius: 8px; padding: 16px; width: min(760px, 94vw); display: grid; gap: 8px; }
+    .modal textarea { min-height: 260px; width: 100%; font: 13px var(--body); }
+    .modal input { width: 100%; }
+    #toast { position: fixed; right: 18px; bottom: 18px; background: #222; color: #fff; padding: 8px 14px; border-radius: 6px; display: none; max-width: 520px; z-index: 30; }
+    #toast.err { background: var(--red); }
+    .pendbox { padding: 10px 14px; margin-bottom: 12px; border-left: 5px solid var(--steel); }
+    .pendbox h3 { margin: 0 0 6px; font-size: 14px; }
+    .pend { display: flex; gap: 10px; align-items: center; padding: 6px 0; border-top: 1px solid var(--hair); flex-wrap: wrap; }
+    select.stage { font-size: 12px; padding: 2px 4px; margin-bottom: 3px; max-width: 220px; }
+  </style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">Truck desk <small>BPA · PortSystem</small></div>
+  <nav><a href="/">Trucks</a><a href="/containers.html" class="on">Containers</a><a href="/lots.html" data-i18n="nav.lots">Lots &amp; owners</a><a href="/stock.html">HELM stock</a><a href="/cmr.html" data-i18n="nav.cmr">CMR register</a><a href="/log.html" data-i18n="nav.log">Truck log</a></nav>
+</header>
+
+<main class="ct-main">
+  <section class="card" style="padding:14px 18px">
+    <div class="head-row">
+      <div>
+        <h2>Containers Smeltė → Ro-Ro</h2>
+        <div class="hint">One file per BL. Every mail check reads the carrier's emails for containers, truck plates and the PTA.
+          A container with no plates turns <b class="err">red</b> once the vessel has arrived. KIPIS drafts stop at Saugoti: you press Pateikti.</div>
+      </div>
+      <div class="spacer"></div>
+      <input id="newBl" placeholder="BL number, e.g. MEDUJW175452" style="width:230px" />
+      <button id="addBl">Open BL file</button>
+      <button id="scanBtn" class="plain">Check mail now</button>
+    </div>
+  </section>
+  <div id="list"></div>
+</main>
+
+<div class="modal" id="mail"><div class="box">
+  <b id="mailTitle">Email</b>
+  <div class="hint">To: <span id="mailTo"></span> · Cc: <span id="mailCc"></span> <span id="mailAtt"></span></div>
+  <input id="mailSubject" />
+  <textarea id="mailText"></textarea>
+  <div class="hint">The signature is added when sent. Nothing is sent until you press Send.</div>
+  <div class="actions"><button id="mailSend">Send</button><button class="plain" id="mailCancel">Cancel</button></div>
+</div></div>
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const enc = encodeURIComponent;
+let files = [], open = new Set(JSON.parse(sessionStorage.getItem('ctOpen') || '[]')), editing = false;
+function toast(msg, err) { const t = $('toast'); t.textContent = msg; t.className = err ? 'err' : ''; t.style.display = 'block'; clearTimeout(toast.h); toast.h = setTimeout(() => t.style.display = 'none', err ? 9000 : 4000); }
+async function api(method, url, body) {
+  const r = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  const d = await r.json().catch(() => ({ status: 'error', message: `HTTP ${r.status}` }));
+  if (d.status !== 'ok') throw new Error(d.message || 'failed');
+  return d;
+}
+let stages = [];
+async function load() {
+  try { const d = await api('GET', '/containers'); files = d.files; stages = d.stages || []; if (!editing) render(); }
+  catch (e) { $('list').innerHTML = `<div class="card err" style="padding:12px">${esc(e.message)}</div>`; }
+}
+function setFile(f) { files = files.map(x => x.id === f.id ? f : x); if (!files.some(x => x.id === f.id)) files.unshift(f); render(); }
+const fileUrl = (f, name) => `/containers/${enc(f.id)}/files/${enc(name)}`;
+const carrierLink = f => f.carrier === 'MSC' ? `https://www.msc.com/en/track-a-shipment?trackingNumber=${enc(f.bl)}&trackingMode=0`
+  : f.carrier === 'Hapag-Lloyd' ? `https://www.hapag-lloyd.com/en/online-business/track/track-by-booking-solution.html?blno=${enc(f.bl)}` : null;
+
+function containerRow(f, c) {
+  const n = c.next || {};
+  const cls = n.key === 'done' ? 'cdone' : n.late ? 'late' : '';
+  const k = c.kipis || {}, st = c.kipisStatus || {};
+  const btn = (label, act, extra = '') => `<button class="${extra}" data-act="${act}" data-id="${esc(f.id)}" data-no="${esc(c.no)}">${label}</button>`;
+  const acts = [];
+  if (n.key === 'kipis' && c.kipisProblem?.load) acts.push(btn('Try again', 'kipis-load'));
+  if (n.key === 'kipis' && !c.kipis?.load && !c.kipisProblem?.load) acts.push(btn('Fill now', 'kipis-load', 'plain'));
+  if (n.key === 'pateikti') acts.push(btn('Read status', c.kipis?.unload ? 'kipis-unload' : 'kipis-load', 'plain'));
+  if (n.key === 'customs') acts.push(btn('Email customs', 'mail-customs'));
+  if (n.key === 'roro') acts.push(btn('Email Ro-Ro', 'mail-roro'));
+  if (c.plates) acts.push(btn(c.cmr ? 'CMR again' : 'Make CMR', 'cmr', c.cmr ? 'plain' : ''));
+  if (k.load && (n.key === 'unload' || (n.key === 'kipis' && c.kipisProblem?.unload))) acts.push(btn(c.kipisProblem?.unload ? 'Unloading PRK — try again' : 'Unloading PRK (Iškrovimo PRK)', 'kipis-unload'));
+  if (n.key === 'dispatch') acts.push(btn('Email dispatch', 'mail-dispatch'));
+  const docs = [c.cmr && `<a target="_blank" href="${fileUrl(f, c.cmr.file)}">CMR</a>`, c.prkPdf && `<a target="_blank" href="${fileUrl(f, c.prkPdf.file)}">PRK ${esc(c.prkPdf.number)}</a>`].filter(Boolean).join(' · ');
+  return `<tr class="${cls}" data-no="${esc(c.no)}">
+    <td class="mono"><b>${esc(c.no)}</b><div class="hint">${esc(c.pallets ?? '?')} pal. · ${esc(c.gross ?? '?')} kg</div>
+      <input data-f="bdkRef" value="${esc(c.bdkRef || '')}" placeholder="BDK nr./eilutė" title="${c.bdkRefByHand ? 'typed' : c.bdkRef ? 'read in KIPIS' : 'not read yet'}" style="width:170px;margin-top:3px" /></td>
+    <td><input data-f="plates" value="${esc(c.plates || '')}" placeholder="ABC123/AB123" /><div class="hint">${esc([c.make, c.driver, c.phone].filter(Boolean).join(' · '))}</div></td>
+    <td><input data-f="load" value="${esc(k.load || '')}" placeholder="loading PRK" /><div class="hint">${esc(st.load || '')}</div></td>
+    <td><input data-f="unload" value="${esc(k.unload || '')}" placeholder="unloading PRK" /><div class="hint">${esc(st.unload || '')}</div></td>
+    <td><select class="stage" data-act="stage" data-id="${esc(f.id)}" data-no="${esc(c.no)}" title="Done outside PortSystem? Move the container to its real stage: the stages before it count as done.">${stages.map(([key, name]) => `<option value="${key}" ${key === n.stage ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select>${n.byHand ? ' <span class="hint">(set by hand)</span>' : ''}
+      <div class="next ${n.late ? 'late' : n.needs ? 'needs' : ''}">${esc(n.label || '')}</div><div class="hint">${docs}</div></td>
+    <td><div class="actions">${acts.join('')}</div></td>
+  </tr>`;
+}
+
+function fileHtml(f) {
+  const cls = f.done ? 'done' : f.late ? 'late' : f.needs ? 'needs' : '';
+  const tags = [
+    f.eta ? `<span class="tag ${f.arrived ? 'g' : ''}">${f.arrived ? 'arrived' : 'ETA'} ${esc(f.eta)}${f.etaBy === 'hand' ? ' (typed)' : f.etaBy === 'arrival notice' ? ' (arrival notice)' : ''}</span>` : '<span class="tag y">ETA not known</span>',
+    f.late ? '<span class="tag red">plates missing</span>' : '',
+    ...(f.ptas || []).map(p => `<span class="tag ${p.accepted ? 'g' : 'y'}">${esc(p.number)}${p.accepted ? ' ✓' : ''}</span>`),
+  ].join(' ');
+  const counts = `${f.containers.length} container(s), ${f.containers.filter(c => c.next.key === 'done').length} done`;
+  const link = carrierLink(f);
+  const ptaBtns = (f.ptas || []).map(p => p.accepted
+    ? (p.pdf ? `<a target="_blank" href="${fileUrl(f, p.pdf)}">PTA ${esc(p.number)} print</a>` : `<span class="hint">PTA ${esc(p.number)} accepted${p.problem ? ` — ${esc(p.problem)}` : ''}</span> <button class="plain" data-act="pta" data-id="${esc(f.id)}" data-pta="${esc(p.number)}">Fetch print</button>`)
+    : `<button data-act="pta" data-id="${esc(f.id)}" data-pta="${esc(p.number)}" title="PortSystem ticks it and presses Patvirtinti in KIPIS, then saves the print and reads the containers' BDK numbers">Accept PTA ${esc(p.number)} in KIPIS</button>${p.problem ? ` <span class="err">${esc(p.problem)}</span>` : ''}`).join(' ');
+  return `<details class="bl ${cls}" data-id="${esc(f.id)}" ${open.has(f.id) ? 'open' : ''}>
+    <summary><b>${esc(f.bl)}</b><span class="meta">${esc(f.carrier)}${f.vessel ? ' · ' + esc(f.vessel) : ''} · ${counts}</span>${tags}</summary>
+    <div class="body">
+      <div class="actions">
+        <button data-act="title" data-id="${esc(f.id)}" class="${f.titlePage ? 'plain' : ''}" title="One Title Page for the whole BL, all its containers">${f.titlePage ? 'Title Page again' : 'Make Title Page'}</button>
+        ${f.titlePage?.file ? `<a class="btn plain" style="background:transparent;color:var(--blue)" target="_blank" href="${fileUrl(f, f.titlePage.file)}">Open Title Page</a>` : ''}
+        ${ptaBtns}
+        ${link ? `<a class="btn plain" style="background:transparent;color:var(--blue)" target="_blank" href="${link}">Open carrier page</a>` : ''}
+        <button class="plain" data-act="mail-roro" data-id="${esc(f.id)}">Email Ro-Ro</button>
+        <button class="plain" data-act="mail-customs" data-id="${esc(f.id)}">Email customs</button>
+      </div>
+      <div class="sec"><table>
+        <tr><th>Container</th><th>Truck plates</th><th>Loading PRK</th><th>Unloading PRK</th><th>Next</th><th></th></tr>
+        ${f.containers.map(c => containerRow(f, c)).join('') || '<tr><td colspan="6" class="hint">No containers yet — they are read from the carrier\'s emails and the BL, or add one below.</td></tr>'}
+      </table></div>
+      <div class="grid">
+        <label>ETA (vessel at Klaipėda)<input type="date" data-b="eta" value="${esc(f.eta || '')}" /></label>
+        <label>Goods name (CMR, Title Page)<input data-b="goodsName" value="${esc(f.goodsName || '')}" /></label>
+        <label>Statistinis Nr. (CMR box 10)<input data-b="hs" value="${esc(f.hs || '')}" placeholder="31026000" /></label>
+        <label>kg per pallet (for NETTO)<input data-b="perPalletKg" value="${esc(f.perPalletKg || '')}" /></label>
+        <label>Shipper (BL) — CMR box 1<textarea data-b="shipper">${esc((f.shipper || []).join('\n'))}</textarea></label>
+        <label>Consignee (BL) — CMR box 2<textarea data-b="consignee">${esc((f.consignee || []).join('\n'))}</textarea></label>
+        <label>Add container<input data-b="addContainer" placeholder="MSBU1886869" /></label>
+        <label>Add PTA number<input data-b="addPta" placeholder="261207-000561-PTA" /></label>
+      </div>
+      <div class="actions"><button data-act="save" data-id="${esc(f.id)}">Save</button>
+        <label class="btn plain" style="background:transparent;color:var(--blue);border:1px solid var(--hair)">Add file<input type="file" data-act="upload" data-id="${esc(f.id)}" style="display:none" /></label>
+        <span class="spacer"></span>
+        <button class="plain" data-act="remove" data-id="${esc(f.id)}">Not ours — remove</button></div>
+      <div class="sec"><h3>Files</h3><div class="files">${(f.files || []).map(x => `<a target="_blank" href="${fileUrl(f, x.name)}" title="${esc(x.label)}">${esc(x.filename)}</a>`).join('') || '<span class="hint">none yet</span>'}</div></div>
+      <details><summary class="hint">History</summary><div class="hist">${(f.history || []).slice().reverse().map(h => `<div>${esc(h.at.slice(0, 16).replace('T', ' '))} — ${esc(h.text)}</div>`).join('')}</div></details>
+    </div>
+  </details>`;
+}
+
+// A BL the mail check found: nothing runs for it until the operator presses Track.
+function pendingHtml(f) {
+  const src = f.source?.subject ? `“${esc(f.source.subject)}”${f.source.date ? ', ' + esc(f.source.date.slice(0, 10)) : ''}` : '';
+  return `<div class="pend"><b>${esc(f.bl)}</b> <span class="hint">${esc(f.carrier)} · ${f.containers.length} container(s) · from ${src}</span>
+    <span class="spacer"></span>
+    <button data-act="track" data-id="${esc(f.id)}">Track this BL</button>
+    <button class="plain" data-act="remove" data-id="${esc(f.id)}">Not ours</button></div>`;
+}
+
+function render() {
+  const pend = files.filter(f => f.pending);
+  const sorted = files.filter(f => !f.pending).sort((a, b) => (a.done - b.done) || (b.late - a.late) || String(a.eta || '9').localeCompare(String(b.eta || '9')));
+  $('list').innerHTML = (pend.length ? `<div class="card pendbox"><h3>Found in mail — is this our Smeltė → Ro-Ro job?</h3>${pend.map(pendingHtml).join('')}</div>` : '') +
+    sorted.map(fileHtml).join('') ||'<div class="card hint" style="padding:12px">No BL files yet. A carrier email with a BL number in its subject opens one at the next mail check, or type the BL above.</div>';
+}
+
+function bodyOf(det) {
+  const b = {};
+  det.querySelectorAll('[data-b]').forEach(el => {
+    const k = el.dataset.b, v = el.value;
+    if (k === 'shipper' || k === 'consignee') b[k] = v.split('\n');
+    else if ((k === 'addContainer' || k === 'addPta') && !v.trim()) return;
+    else b[k] = v;
+  });
+  b.containers = [...det.querySelectorAll('tr[data-no]')].map(tr => ({
+    no: tr.dataset.no, plates: tr.querySelector('[data-f=plates]').value, bdkRef: tr.querySelector('[data-f=bdkRef]').value,
+    kipis: { load: tr.querySelector('[data-f=load]').value, unload: tr.querySelector('[data-f=unload]').value },
+  }));
+  return b;
+}
+
+let mailCtx = null;
+async function openMail(id, kind, no) {
+  const d = await api('GET', `/containers/${enc(id)}/email/${kind}${no ? `?container=${enc(no)}` : ''}`);
+  let m = d.email;
+  if (kind === 'dispatch' && !m.pdf) {
+    toast('Fetching the PRK PDF from KIPIS…');
+    await api('POST', `/containers/${enc(id)}/prk-pdf/${enc(no)}`);
+    m = (await api('GET', `/containers/${enc(id)}/email/dispatch?container=${enc(no)}`)).email;
+  }
+  mailCtx = { id, kind, no };
+  $('mailTitle').textContent = { customs: 'PRKs to customs (lub0)', roro: 'Containers and trucks to Ro-Ro', dispatch: `Unloading PRK to the dispatch — ${no}` }[kind];
+  $('mailTo').textContent = m.to.join(', '); $('mailCc').textContent = m.cc.join(', ');
+  $('mailAtt').innerHTML = m.pdf ? ` · attached: <a target="_blank" href="${fileUrl({ id }, m.pdf)}">${esc(m.prk)}.pdf</a>` : '';
+  $('mailSubject').value = m.subject; $('mailText').value = m.text;
+  $('mail').classList.add('open');
+}
+$('mailCancel').onclick = () => { $('mail').classList.remove('open'); mailCtx = null; };
+$('mailSend').onclick = async () => {
+  if (!mailCtx) return;
+  $('mailSend').disabled = true;
+  try {
+    const d = await api('POST', `/containers/${enc(mailCtx.id)}/email/${mailCtx.kind}/send`, { container: mailCtx.no, subject: $('mailSubject').value, text: $('mailText').value });
+    setFile(d.file); $('mail').classList.remove('open'); mailCtx = null; toast('Sent.');
+  } catch (e) { toast(e.message, true); }
+  finally { $('mailSend').disabled = false; }
+};
+
+document.addEventListener('toggle', e => {
+  const d = e.target.closest?.('details.bl');
+  if (!d || e.target !== d) return;
+  d.open ? open.add(d.dataset.id) : open.delete(d.dataset.id);
+  sessionStorage.setItem('ctOpen', JSON.stringify([...open]));
+}, true);
+document.addEventListener('focusin', e => { if (e.target.closest('details.bl') && e.target.matches('input,textarea')) editing = true; });
+document.addEventListener('change', async e => {
+  const el = e.target;
+  if (el.dataset.act !== 'upload' || !el.files[0]) return;
+  const file = el.files[0];
+  try {
+    const r = await fetch(`/containers/${enc(el.dataset.id)}/upload?name=${enc(file.name)}`, { method: 'POST', body: file, headers: { 'Content-Type': 'application/octet-stream' } });
+    const d = await r.json(); if (d.status !== 'ok') throw new Error(d.message);
+    setFile(d.file); toast('File added.');
+  } catch (err) { toast(err.message, true); }
+});
+// Moving a container to its real stage (work done outside PortSystem).
+document.addEventListener('change', async e => {
+  const el = e.target;
+  if (el.dataset.act !== 'stage') return;
+  const name = el.options[el.selectedIndex].text;
+  if (!confirm(`Move ${el.dataset.no} to "${name}"? The steps before it count as done.`)) { render(); return; }
+  try {
+    const d = await api('POST', `/containers/${enc(el.dataset.id)}`, { containers: [{ no: el.dataset.no, stage: el.value }] });
+    editing = false; setFile(d.file); toast(`${el.dataset.no}: ${name}`);
+  } catch (err) { toast(err.message, true); render(); }
+});
+document.addEventListener('click', async e => {
+  const b = e.target.closest('button[data-act]');
+  if (!b) return;
+  const { act, id, no, pta } = b.dataset;
+  const det = b.closest('details.bl');
+  b.disabled = true;
+  try {
+    let d;
+    if (act === 'save') { d = await api('POST', `/containers/${enc(id)}`, bodyOf(det)); editing = false; toast('Saved.'); }
+    else if (act === 'remove') { if (!confirm('Remove this BL file from the list? (It can be opened again by typing the BL.)')) return; d = await api('POST', `/containers/${enc(id)}`, { removed: true }); files = files.filter(x => x.id !== id); render(); return; }
+    else if (act === 'track') {
+      // Track, then Playwright opens the carrier's tracking page, pastes the BL and reads the ETA.
+      d = await api('POST', `/containers/${enc(id)}`, { track: true });
+      open.add(id); sessionStorage.setItem('ctOpen', JSON.stringify([...open]));
+      editing = false; setFile(d.file);
+      toast(`Tracking. Checking the ETA on ${d.file.carrier}…`);
+      const e = await api('POST', `/containers/${enc(id)}/eta`);
+      setFile(e.file);
+      toast(e.message, !!e.etaFailed);
+      if (e.etaFailed) document.querySelector(`details.bl[data-id="${CSS.escape(id)}"] input[data-b=eta]`)?.focus();
+      return;
+    }
+    else if (act === 'title') { d = await api('POST', `/containers/${enc(id)}/title-page`); toast(`Title Page made: ${d.file.titlePage.containers.length} container(s).`); }
+    else if (act === 'cmr') { d = await api('POST', `/containers/${enc(id)}/cmr/${enc(no)}`); toast(`CMR made for ${no}.`); }
+    else if (act === 'pta') {
+      const f = files.find(x => x.id === id), p = f.ptas.find(x => x.number === pta);
+      if (!p.accepted && !confirm(`PortSystem will open PTA ${pta} in KIPIS, tick it and press Patvirtinti (accept), save its print and read the containers' BDK numbers. Go ahead?`)) return;
+      toast('Working in KIPIS…'); d = await api('POST', `/containers/${enc(id)}/pta/${enc(pta)}/accept`); toast(d.message);
+    }
+    else if (act === 'kipis-load' || act === 'kipis-unload') { toast('Working in KIPIS…'); d = await api('POST', `/containers/${enc(id)}/kipis/${enc(no)}/${act.slice(6)}`); toast(d.message); }
+    else if (act.startsWith('mail-')) { await openMail(id, act.slice(5), no); return; }
+    if (d?.file) { editing = false; setFile(d.file); }
+  } catch (err) { toast(err.message, true); }
+  finally { b.disabled = false; }
+});
+$('addBl').onclick = async () => {
+  try { const d = await api('POST', '/containers/create', { bl: $('newBl').value }); open.add(d.file.id); $('newBl').value = ''; setFile(d.file); }
+  catch (e) { toast(e.message, true); }
+};
+$('scanBtn').onclick = async () => {
+  $('scanBtn').disabled = true;
+  try { files = (await api('POST', '/containers/scan')).files; editing = false; render(); toast('Mail checked.'); }
+  catch (e) { toast(e.message, true); }
+  finally { $('scanBtn').disabled = false; }
+};
+load();
+setInterval(load, 60 * 1000);
+</script>
+</body>
+</html>

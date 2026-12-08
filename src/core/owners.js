@@ -154,6 +154,36 @@ const receiverCountryFor = company => (loadConfig().companies[company] || {}).re
 // One release line, as a stable key for "trucks already filed against it".
 const releaseKey = r => [r.seller, r.buyer, r.vessel, r.product].join('|');
 
+// The release number a truck on this (merged) line starts on: the first of its releases with
+// anything left, else the last one. A truck that finishes it and goes on to the next is split on
+// the CMR (cmr.splitFor).
+// Releases are used in order: once a truck of this line is in the HELM ledger on a later release
+// (a split CMR, or box 5 corrected by hand), the earlier ones are finished, whatever the stock
+// server still shows — it lags (296792 showed 28 t for hours after NLO546 finished it; NUF141
+// was then filed on it, owner 2026-12-02: "still putting the old one").
+function startsOn(line) {
+  const members = (line.members || [line]).filter(m => m.numbers?.length);
+  if (!members.length) return null;
+  const from = Math.max(0, lastUsedIndex(members.map(m => m.numbers[0].value)));
+  const rest = members.slice(from);
+  const hit = rest.find(m => m.remainingKg > 0) || rest[rest.length - 1];
+  return hit.numbers[0].value;
+}
+
+// Of these release numbers (oldest first), the index of the last one the HELM ledger has a truck
+// on; -1 when none.
+function lastUsedIndex(ids) {
+  let at = -1;
+  try {
+    const l = require('./helmStock').load();
+    if (!l) return -1;
+    const used = new Set();
+    for (const b of l.blocks) for (const x of b.lines) used.add(String(x.contract ?? '').trim());
+    ids.forEach((id, i) => { if (used.has(String(id))) at = i; });
+  } catch { /* no ledger */ }
+  return at;
+}
+
 // Where an order loads from. Returns { owner, vessels, source, note, releases? } or { stop }.
 // ownLotsOf(company, cargo) → [{ vessel }] from the lot registry (self-loaders' own lots).
 // pendingKgFor(releaseKey) → gross kg of PortSystem drafts on that release not yet submitted and
@@ -187,10 +217,13 @@ async function resolveOrder({ company, cargo, grossKg }, ownLotsOf, pendingKgFor
       });
       if (!candidates.length) return { stop: `${buyer}'s release for ${cargo} names no vessel and the seller's stock report has no ${cargo} with a truck left — set the vessel for the release on the Lots page` };
     }
+    // Each line keeps its releases in order (the stock list's, then our book's), so the truck is
+    // recorded on the one it actually starts on: UHB Agro's DAP on ADAROSE is 291568 (used up),
+    // 296792 (nearly) and 297713 (new) — trucks were recorded on 291568 (owner, 2026-12-02).
     for (const r of candidates) {
       const k = releaseKey(r);
-      if (merged.has(k)) merged.get(k).remainingKg += r.remainingKg;
-      else merged.set(k, { ...r });
+      if (merged.has(k)) { merged.get(k).remainingKg += r.remainingKg; merged.get(k).members.push(r); }
+      else merged.set(k, { ...r, members: [r] });
     }
     const mine = [...merged.values()];
     const left = r => r.remainingKg - pendingKgFor(releaseKey(r));
@@ -202,7 +235,7 @@ async function resolveOrder({ company, cargo, grossKg }, ownLotsOf, pendingKgFor
       const vessels = [...new Set(open.map(r => r.vessel))];
       return {
         owner: sellers[0], vessels, source: 'release',
-        releases: open.map(r => ({ key: releaseKey(r), vessel: r.vessel, no: r.numbers?.[0]?.value || null })),
+        releases: open.map(r => ({ key: releaseKey(r), vessel: r.vessel, no: startsOn(r) })),
         note: `${buyer}'s ${sellers[0]} release (${open.map(show).join(', ')})`,
       };
     }
@@ -266,4 +299,4 @@ function setNotBuyer(company, notBuyer) {
   saveConfig(c);
 }
 
-module.exports = { loadConfig, fetchReleases, resolveOrder, releaseKey, buyerFor, sellerFor, receiverCountryFor, isSelfLoader, isNotBuyer, setCompany, setNotBuyer, releaseMatches, sameCompany };
+module.exports = { lastUsedIndex, loadConfig, fetchReleases, resolveOrder, releaseKey, buyerFor, sellerFor, receiverCountryFor, isSelfLoader, isNotBuyer, setCompany, setNotBuyer, releaseMatches, sameCompany };

@@ -219,6 +219,10 @@ async function openKipis() {
     });
   }
 
+  const recorder = require('../../KIPIS_skills/recorder');
+  await context.exposeBinding('__kipisRecord', recorder.onBinding);
+  await context.addInitScript(recorder.recorderScript);
+
   context.on('page', page => {
     attachDownloadHandler(page);
     installPateiktiGuard(page).catch(err => console.error('PateiktiGuard install failed:', err.message));

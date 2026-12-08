@@ -160,7 +160,15 @@ async function draftFor(order, { releaseId, date, extraText = '' } = {}) {
   const { own, releases } = await releaseStamp.releasesFor(order).catch(() => ({ own: false, releases: [] }));
   // The release the order was filed on comes first when the operator has not picked one.
   const filedOn = order.loadsFrom?.releaseNo && releases.find(r => r.id === String(order.loadsFrom.releaseNo));
-  let release = releases.find(r => r.id === releaseId) || filedOn || (releases.length === 1 ? releases[0] : releases.find(r => r.remainingKg > 0) || releases[0] || null);
+  // Releases are used in order (oldest first): a release earlier than one the HELM ledger already
+  // has a truck on is finished, though the stock server may still show some left (296792 after
+  // NLO546 finished it; NUF141's CMR was drafted on it, owner 2026-12-02).
+  const moved = owners.lastUsedIndex(releases.map(r => r.id));
+  const current = moved >= 0 ? releases.slice(moved) : releases;
+  const stale = r => r && releases.indexOf(r) < moved;
+  let release = releases.find(r => r.id === releaseId)
+    || (!stale(filedOn) && filedOn)
+    || (current.length === 1 ? current[0] : current.find(r => r.remainingKg > 0) || current[0] || null);
   // A truck that finishes one release and starts the next (owner, 2026-11-27, UHB Agro's DAP:
   // GZA184//ID436 took the last 3 200 kg of 291568 and 24 080 kg of 296792): one CMR, the weight
   // per release, each marked with its release number. Proposed when the release has less left
@@ -327,6 +335,14 @@ function releaseBuyer(release) {
   return (release && release.buyer) || '';
 }
 
+// The release a printed CMR is on. Box 5 as the operator left it wins: OAN897//OP577 was drafted
+// on 296792 and corrected by hand to "Release 297713" (owner, 2026-12-02). Only a box 5 naming one
+// release ("Release 297713") counts; otherwise the release the draft was on.
+function printedRelease(entry) {
+  const m = String(entry?.cmr?.documents || '').trim().match(/^Release\s+(\d[\d-]{3,})$/i);
+  return m ? m[1] : (entry?.releaseId || null);
+}
+
 // Print: draw the PDF, write the register line, and remember what the operator confirmed.
 async function issue({ order, key, releaseId, terminal, cmr, remember = true }) {
   const pdf = await buildCmr(cmr);
@@ -367,6 +383,10 @@ const copiesOf = () => ({ cmr: 1, prk: 1 });
 
 // One PDF to print in one go: the CMR × its copies, then the PRK × its copies.
 async function printPack(parts) {
+  // One document, one copy: its own bytes, not re-saved. A waybill re-saved by pdf-lib printed with
+  // the text shifted up and the tops of the letters cut (owner, 2026-11-30).
+  const real = parts.filter(p => p.buffer && p.copies);
+  if (real.length === 1 && real[0].copies === 1) return real[0].buffer;
   const { PDFDocument } = require('pdf-lib');
   const out = await PDFDocument.create();
   for (const { buffer, copies } of parts) {
@@ -377,4 +397,4 @@ async function printPack(parts) {
   return Buffer.from(await out.save());
 }
 
-module.exports = { draftFor, issue, reprint, register, forOrder, copiesOf, printPack, deliveryFromText, deliveryDetails, finishDelivery, countryFor, shipmentFromText, hsCodeFor, goodsName, splitDelivery, withBag, tidy };
+module.exports = { draftFor, issue, printedRelease, reprint, register, forOrder, copiesOf, printPack, deliveryFromText, deliveryDetails, finishDelivery, countryFor, shipmentFromText, hsCodeFor, goodsName, splitDelivery, withBag, tidy };

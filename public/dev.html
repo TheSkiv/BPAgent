@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Developer · PortSystem</title>
+  <link rel="stylesheet" href="/ui.css" />
+  <style>
+    .dev-main { max-width: 1320px; margin: 0 auto; padding: 18px 20px 60px; display: grid; gap: 16px; }
+    .dev-main > section { padding: 16px 18px; }
+    .dev-main h2 { font: 700 20px var(--display); margin-bottom: 2px; }
+    .hint { font-size: 13px; color: var(--steel); }
+    .row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; margin-top: 12px; }
+    .row label { display: block; font-size: 12px; font-weight: 600; color: var(--steel); margin-bottom: 3px; }
+    .row input { width: auto; }
+    #name { width: 320px; } .doc-input { width: 120px; text-transform: uppercase; } #noteText { width: 420px; }
+    .state { font-size: 13px; margin-top: 10px; }
+    .err { color: var(--red); }
+    .rec-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--red); margin-right: 6px; animation: blink 1.2s infinite; }
+    @keyframes blink { 50% { opacity: .25; } }
+    .docs { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    .docs button { font: 600 13px var(--body); padding: 5px 11px; border-radius: 6px; border: 1px solid var(--hair); background: var(--paper); color: var(--ink); cursor: pointer; }
+    .docs button.on { border-color: var(--blue); background: var(--blue); color: #fff; }
+    .docs .arrow { color: var(--steel); }
+    .scroll { max-height: 520px; overflow: auto; margin-top: 12px; border: 1px solid var(--hair-2); border-radius: 6px; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    td, th { padding: 6px 6px; border-top: 1px solid var(--hair-2); text-align: left; vertical-align: top; }
+    th { position: sticky; top: 0; background: var(--paper); font-weight: 600; color: var(--steel); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; border-top: 0; }
+    td.mono { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+    tr.page td { background: var(--fog); font-weight: 600; }
+    tr.document td { background: var(--hair-2); font-weight: 700; }
+    tr.note td { color: var(--blue); }
+    tr.human td { color: var(--red); }
+    .by-auto { color: var(--steel); }
+    .list a { margin-right: 10px; }
+  </style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">Developer <small>BPA · PortSystem</small></div>
+  <nav><a href="/">Trucks</a></nav>
+  <div class="spacer"></div>
+  <span class="light" id="kipisLight">KIPIS …</span>
+</header>
+<main class="dev-main">
+  <section class="card">
+    <h2>Record KIPIS steps</h2>
+    <p class="hint">Type the workflow name, then do its KIPIS part in the KIPIS window. Add each document as you get to it (PTA, PRK, PVZ…); steps are kept under the current one. Only KIPIS is recorded — describe the email parts to Claude Code. Passwords and the login page are never recorded. Recordings stay on this PC in <span class="mono">data\recordings</span>.</p>
+    <datalist id="docTypes"><option>PTA</option><option>PRK</option><option>PVZ</option><option>BDK</option><option>VZT</option><option>KDA</option></datalist>
+    <div class="row" id="startRow">
+      <div><label for="name">Workflow name</label><input id="name" placeholder="e.g. Konteinerio pergabenimas" autocomplete="off" /></div>
+      <div><label for="firstDoc">First document</label><input id="firstDoc" class="doc-input" list="docTypes" placeholder="PTA" autocomplete="off" /></div>
+      <button class="btn primary" id="startBtn">Start recording</button>
+    </div>
+    <div id="runBox" hidden>
+      <div class="row">
+        <div><label>Documents (click to switch back)</label><div class="docs" id="docs"></div></div>
+        <div><label for="nextDoc">Next document</label><input id="nextDoc" class="doc-input" list="docTypes" placeholder="PRK" autocomplete="off" /></div>
+        <button class="btn" id="docBtn">Add document</button>
+        <div style="flex:1"></div>
+        <button class="btn danger" id="stopBtn">Stop and save</button>
+      </div>
+      <div class="row">
+        <div><label for="noteText">Note (optional: why, where a value comes from)</label><input id="noteText" placeholder="e.g. container number is from the PTA" autocomplete="off" /></div>
+        <button class="btn" id="noteBtn">Add note</button>
+      </div>
+    </div>
+    <div class="state" id="state"></div>
+    <div class="scroll" id="liveWrap" hidden>
+      <table><thead><tr><th>#</th><th>Document</th><th>By</th><th>Action</th><th>Selector</th><th>Label / text</th><th>Value</th><th>Row</th></tr></thead><tbody id="live"></tbody></table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Recordings</h2>
+    <p class="hint">Steps in red are Pateikti / Anuliuoti: human only, automation stops at Saugoti.</p>
+    <div class="scroll">
+      <table><thead><tr><th>Started</th><th>Workflow</th><th>Documents</th><th>Steps</th><th>KIPIS pages</th><th></th></tr></thead><tbody id="list"></tbody></table>
+    </div>
+    <div class="scroll" id="viewWrap" hidden>
+      <table><thead><tr><th>#</th><th>Document</th><th>By</th><th>Action</th><th>Selector</th><th>Label / text</th><th>Value</th><th>Row</th></tr></thead><tbody id="view"></tbody></table>
+    </div>
+  </section>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  const post = (url, body) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then(r => r.json());
+  const time = iso => iso ? new Date(iso).toLocaleString('lt-LT') : '';
+  const fail = d => { if (d.status !== 'ok') { $('state').innerHTML = `<span class="err">${esc(d.message)}</span>`; return true; } return false; };
+
+  function rows(steps, docs) {
+    return steps.map(s => {
+      const el = s.el || {};
+      const doc = s.doc >= 0 ? `${s.doc + 1}. ${docs[s.doc] || ''}` : '';
+      if (s.kind === 'document') return `<tr class="document"><td>${s.n}</td><td colspan="7">${esc(doc)}</td></tr>`;
+      const cls = s.kind === 'page' ? 'page' : s.kind === 'note' ? 'note' : s.humanOnly ? 'human' : '';
+      const action = s.kind === 'page' ? `page ${s.page}` : s.kind === 'press' ? `press ${s.key}` : s.kind;
+      const label = s.kind === 'page' ? s.title : (el.label || el.text);
+      return `<tr class="${cls}"><td>${s.n}</td><td>${esc(doc)}</td><td class="${s.by === 'auto' ? 'by-auto' : ''}">${esc(s.by)}</td><td>${esc(action)}</td>`
+        + `<td class="mono">${esc(s.kind === 'page' ? s.url : el.selector)}</td><td>${esc(label)}</td><td>${esc(s.value)}</td>`
+        + `<td>${esc(el.row)}${el.matches ? ` <span class="err">(${el.matches} matches)</span>` : ''}</td></tr>`;
+    }).join('');
+  }
+
+  let lastKey = '';
+  async function refresh() {
+    let d;
+    try { d = await fetch('/dev/rec').then(r => r.json()); } catch { $('state').innerHTML = '<span class="err">Server not answering.</span>'; return; }
+    const k = d.kipis || {};
+    $('kipisLight').textContent = k.state === 'main' ? 'KIPIS open' : k.state === 'login' ? 'KIPIS: log in' : 'KIPIS closed';
+    const r = d.recording;
+    $('startRow').hidden = !!r; $('runBox').hidden = !r; $('liveWrap').hidden = !r;
+    if (!r) {
+      if (!$('state').dataset.keep) $('state').textContent = k.state === 'closed' ? 'Open KIPIS from the dashboard before recording.' : '';
+      lastKey = ''; return;
+    }
+    delete $('state').dataset.keep;
+    $('state').innerHTML = `<span class="rec-dot"></span>Recording “${esc(r.name)}” since ${esc(time(r.startedAt))} — ${r.steps} steps.`
+      + (r.doc < 0 ? ' <span class="err">Add the first document.</span>' : '');
+    const key = `${r.steps}|${r.doc}|${r.docs.length}`;
+    if (key === lastKey) return;
+    lastKey = key;
+    $('docs').innerHTML = r.docs.map((t, i) => `${i ? '<span class="arrow">→</span>' : ''}<button data-i="${i}" class="${i === r.doc ? 'on' : ''}">${i + 1}. ${esc(t)}</button>`).join('') || '<span class="hint">none yet</span>';
+    $('live').innerHTML = rows(r.recent, r.docs);
+    $('liveWrap').scrollTop = $('liveWrap').scrollHeight;
+  }
+
+  $('startBtn').addEventListener('click', async () => {
+    if (fail(await post('/dev/rec/start', { name: $('name').value, doc: $('firstDoc').value }))) return;
+    $('firstDoc').value = ''; refresh(); loadList();
+  });
+  const addDoc = async () => {
+    if (fail(await post('/dev/rec/doc', { type: $('nextDoc').value }))) return;
+    $('nextDoc').value = ''; refresh();
+  };
+  $('docBtn').addEventListener('click', addDoc);
+  $('nextDoc').addEventListener('keydown', e => { if (e.key === 'Enter') addDoc(); });
+  $('docs').addEventListener('click', async e => {
+    const b = e.target.closest('button'); if (!b) return;
+    if (!fail(await post('/dev/rec/doc/switch', { index: Number(b.dataset.i) }))) refresh();
+  });
+  $('stopBtn').addEventListener('click', async () => {
+    const d = await post('/dev/rec/stop');
+    if (fail(d)) return;
+    $('state').textContent = `Saved “${d.recording.name}” — ${d.recording.steps} steps.`; $('state').dataset.keep = '1';
+    refresh(); loadList();
+  });
+  const addNote = async () => {
+    if (!fail(await post('/dev/rec/note', { text: $('noteText').value }))) { $('noteText').value = ''; refresh(); }
+  };
+  $('noteBtn').addEventListener('click', addNote);
+  $('noteText').addEventListener('keydown', e => { if (e.key === 'Enter') addNote(); });
+
+  async function loadList() {
+    const d = await fetch('/dev/recordings').then(r => r.json());
+    $('list').innerHTML = (d.recordings || []).map(r => {
+      const u = `/dev/recordings/${encodeURIComponent(r.id)}`;
+      return `<tr><td>${esc(time(r.startedAt))}</td><td>${esc(r.name)}${r.stoppedAt ? '' : ' <em>(running)</em>'}</td><td>${esc(r.docs.join(' → '))}</td><td>${r.steps}</td><td>${r.pages}</td>`
+        + `<td class="list"><a href="#" data-view="${esc(r.id)}">View</a><a href="${u}?format=md" target="_blank">Markdown</a><a href="${u}?format=md&download=1">Download</a></td></tr>`;
+    }).join('') || '<tr><td colspan="6" class="hint">No recordings yet.</td></tr>';
+  }
+  $('list').addEventListener('click', async e => {
+    const id = e.target.dataset && e.target.dataset.view;
+    if (!id) return;
+    e.preventDefault();
+    const r = (await fetch(`/dev/recordings/${encodeURIComponent(id)}`).then(x => x.json())).recording || {};
+    $('viewWrap').hidden = false;
+    $('view').innerHTML = rows(r.steps || [], r.docs || []);
+  });
+
+  refresh(); loadList();
+  setInterval(refresh, 1500);
+</script>
+</body>
+</html>

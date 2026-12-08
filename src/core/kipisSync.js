@@ -46,7 +46,16 @@ function applyKipisList(listed, { recordExistingPrk }) {
     // A record that was taken to another day keeps the draft's number but handed the draft on —
     // the order it went to owns it (owner, 2026-11-24: KTU519//FD377's 006341 went Patvirtintas,
     // the cancelled 2026-11-24-022 took the status and tomorrow's 2026-11-25-001 stayed Ruošiamas).
-    const own = all.find(o => o.docs?.PRK?.number === doc.number && !orderStore.handedOnDraft(o)) || all.find(o => o.docs?.PRK?.number === doc.number);
+    let own = all.find(o => o.docs?.PRK?.number === doc.number && !orderStore.handedOnDraft(o)) || all.find(o => o.docs?.PRK?.number === doc.number);
+    // S78: a duplicate cancelled by hand whose PRK was then submitted hands it to the record left.
+    if (own && own.state === 'cancelled' && (PRK_SUBMITTED.test(status) || PRK_LOADED.test(status))) {
+      const r = orderStore.handPrkToTwin(own.id, { status });
+      if (r.twin) {
+        changed.push(`${r.twin.plate}: ${doc.number} (${status}) from the cancelled duplicate ${own.id}${r.draft ? `; our draft ${r.draft} to delete` : ''}`);
+        if (r.draft) superseded.push(r.draft);
+        own = r.twin;
+      }
+    }
     if (own) {
       if (own.docs.PRK.status !== status) {
         orderStore.attachDocument(own.id, { type: 'PRK', number: doc.number, status }, { actor: 'kipis', date: orderStore.dateOf(own.id) });

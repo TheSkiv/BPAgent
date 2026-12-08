@@ -10,7 +10,7 @@
 <body>
   <header class="topbar">
     <div class="brand">Truck desk <small>BPA · PortSystem</small></div>
-    <nav><a href="/" class="on">Trucks</a><a href="/lots.html" data-i18n="nav.lots">Lots &amp; owners</a><a href="/stock.html">HELM stock</a><a href="/cmr.html" data-i18n="nav.cmr">CMR register</a><a href="/log.html" data-i18n="nav.log">Truck log</a></nav>
+    <nav><a href="/" class="on">Trucks</a><a href="/containers.html">Containers</a><a href="/lots.html" data-i18n="nav.lots">Lots &amp; owners</a><a href="/stock.html">HELM stock</a><a href="/cmr.html" data-i18n="nav.cmr">CMR register</a><a href="/log.html" data-i18n="nav.log">Truck log</a></nav>
     <label class="search" aria-label="Find a truck">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="5.5" stroke="currentColor" stroke-width="1.6"/><path d="M11 11l3.5 3.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
       <input id="search" type="search" placeholder="Find a truck — plate, company, cargo, PRK" autocomplete="off" />
@@ -22,6 +22,7 @@
     <button class="btn" id="openBtn">Open KIPIS</button>
     <button class="btn primary" id="recheckBtn" title="Fetches new order emails; new trucks are then filed automatically">Check mail</button>
   </header>
+  <a href="/dev.html" id="devLink" title="Developer window" onclick="window.open('/dev.html', 'portsystem-dev', 'width=1280,height=860'); return false;" style="position:fixed;right:6px;bottom:4px;z-index:5;font:11px var(--mono);color:var(--steel);opacity:.35;text-decoration:none;">dev</a>
 
   <div class="frame">
     <main>
@@ -93,7 +94,17 @@
         <div><label>&nbsp;</label><label style="display:flex;gap:8px;align-items:center;font-size:14px;color:var(--ink);font-weight:500"><input type="checkbox" id="modalBulkCheck" style="width:auto" /> Bulk cargo</label></div>
       </div>
       <div id="modalStatus" style="font-size:13px"></div>
-      <div class="row"><button class="btn" id="modalCmrBtn" style="margin-right:auto" title="Fill in and print a CMR for this truck">CMR</button><button class="btn quiet" id="modalClose">Close</button><button class="btn primary" id="modalSaveBtn">Save changes</button></div>
+      <div class="row"><button class="btn" id="modalCmrBtn" title="Fill in and print a CMR for this truck">CMR</button><button class="btn" id="modalTodayBtn" style="display:none" title="The truck is coming early: put it on today's list, with its PRK and sent email">Move to today</button><span style="margin-right:auto"></span><button class="btn quiet" id="modalClose">Close</button><button class="btn primary" id="modalSaveBtn">Save changes</button></div>
+    </div>
+  </div>
+
+  <!-- An incoming truck: numbers, files, reply to the dispatch, Title Page -->
+  <div class="dialog-back" id="incomingDialog">
+    <div class="dialog wide" role="dialog" aria-modal="true" aria-labelledby="inTitle">
+      <h2 id="inTitle"></h2>
+      <div id="inBody"></div>
+      <div id="inStatus" style="font-size:13px"></div>
+      <div class="row"><button class="btn" id="inDoneBtn"></button><span style="margin-right:auto"></span><button class="btn quiet" id="inClose">Close</button><button class="btn primary" id="inSaveBtn">Save changes</button></div>
     </div>
   </div>
 
@@ -147,6 +158,7 @@
       <div><label for="dispatchSubject">Subject</label><input id="dispatchSubject" /></div>
       <div><label for="dispatchText">Text</label><textarea id="dispatchText"></textarea></div>
       <div id="dispatchSigWrap" style="display:none"><label>Signature (added when sent)</label><div class="sigpreview" id="dispatchSig"></div></div>
+      <label id="dispatchTomorrowWrap" style="display:none;gap:8px;align-items:center;font-size:14px;color:var(--ink);font-weight:500"><input type="checkbox" id="dispatchTomorrow" style="width:auto" /> <span id="dispatchTomorrowText">Move to tomorrow</span></label>
       <div id="dispatchStatus" style="font-size:13px"></div>
       <div class="row"><button class="btn quiet" id="dispatchCancel">Close</button><button class="btn go" id="dispatchSend">Send email</button></div>
     </div>
@@ -249,6 +261,8 @@
       { key: 'bagged', label: t('Bagged'), test: o => !o.bulk },
       { key: 'bulk',   label: t('Bulk'),   test: o => !!o.bulk },
       { key: 'all',    label: t('All'),    test: () => true },
+      // Incoming trucks (owner, 2026-12-07): ANT VARTU at the Ro-Ro gate → VZT, PRK, BDK, Title Page.
+      { key: 'incoming', label: t('Incoming'), test: () => false, incoming: true },
     ];
     let activeKind = 'all';
     try { if (KINDS.some(k => k.key === localStorage.getItem('kind'))) activeKind = localStorage.getItem('kind'); } catch { /* all */ }
@@ -256,6 +270,7 @@
     let orders = [];             // every order today (open + closed), with its stage
     let pending = [];            // emails waiting for the sender's confirmation
     let held = [];               // trucks waiting for the day their email gives (/gmail/last)
+    let incoming = [];           // incoming trucks (/incoming): open first, done ones green at the bottom
 
     function routeHtml(st) {
       return `<div class="route" aria-label="${esc(t(st.route[Math.max(st.stop, 0)] || ''))}">${st.route.map((name, i) =>
@@ -347,6 +362,33 @@
       </article>`;
     }
 
+    // An incoming truck: CMR number, plates, the KIPIS numbers so far, what it waits for.
+    function incomingHtml(x) {
+      const cls = x.done ? 'done incoming-done' : x.next?.needs ? 'needs' : 'system';
+      // EU goods: no invoice to the dispatch, no BDK (workflows/yara-truck-incoming-eu.md).
+      const ROUTE = x.eu ? ['Gate', 'Docs', 'VZT', 'PRK', 'Email', 'Title Page'] : ['Gate', 'Docs', 'Invoice', 'VZT', 'PRK', 'Email', 'BDK', 'Title Page'];
+      const have = x.eu ? [!!x.antVartu, !!x.clientEmail, !!x.kipis?.VZT, !!x.kipis?.PRK, !!x.dispatch?.sentAt, !!x.titlePage]
+        : [!!x.antVartu, !!x.clientEmail, !!x.reply?.sentAt, !!x.kipis?.VZT, !!x.kipis?.PRK, !!x.dispatch?.sentAt, !!x.kipis?.BDK, !!x.titlePage];
+      const here = x.done ? ROUTE.length : have.findIndex(h => !h);
+      const items = (x.transit?.items || []).map(i => i.name).filter(Boolean).join(', ');
+      const kg = (x.transit?.items || []).reduce((s, i) => s + (Number(i.gross) || 0), 0);
+      return `<article class="truck ${cls}">
+        <div>
+          <div class="plate" data-incoming="${esc(x.id)}" title="${esc(t('Open the truck, its numbers and files'))}">${esc(x.plates || (x.cmrNumber ? 'LT ' + x.cmrNumber : t('Plates not known')))}</div>
+          <div class="who"><b>${x.eu ? 'EU' : 'Non-EU'}</b> · ${esc(x.transit?.sender?.short || 'Yara')} →${esc(x.transit?.consignee?.short || '?')} · ${esc(t('gate {time}', { time: x.antVartu?.date ? new Date(x.antVartu.date).toLocaleString('lt-LT', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '?' }))}</div>
+        </div>
+        <div>
+          <div class="what">${x.cmrNumber ? `<span class="mono">LT ${esc(x.cmrNumber)}</span>` : `<span class="warn">${t('CMR number not read')}</span>`}${items ? ' · ' + esc(items) : ''}${kg ? ` · ${kg.toLocaleString('lt-LT')} kg` : ''}</div>
+          <div class="what sub">${['VZT', 'PRK', 'BDK'].map(k => x.kipis?.[k] ? `<span class="mono">${esc(x.kipis[k])}</span>` : '').filter(Boolean).join(' · ') || '&nbsp;'}</div>
+          <div class="route">${ROUTE.map((n, i) => `<span class="stop ${i < here ? 'past' : i === here ? 'here' : ''}">${esc(t(n))}</span>`).join('')}</div>
+        </div>
+        <div class="next">
+          <div class="label">${esc(t(x.next?.label || ''))}</div>
+          <div class="actions">${x.next?.key === 'dispatch' ? `<button class="btn go small" data-incoming-email="${esc(x.id)}">${t('Send email')}</button>` : ''}<button class="btn small" data-incoming="${esc(x.id)}">${t('Open')}</button></div>
+        </div>
+      </article>`;
+    }
+
     function matches(o, q) {
       if (!q) return true;
       const hay = [o.plate, o.company, o.sender, o.cargo, o.vessel, o.docs?.PRK?.number, o.id].join(' ').toLowerCase().replace(/[\s/]+/g, '');
@@ -360,11 +402,23 @@
       const kind = KINDS.find(k => k.key === (q ? 'all' : activeKind));
       const isNeeds = o => ['needs', 'failed'].includes(o.stage.group) && !o.leftover && !o.later;
       $('kinds').innerHTML = KINDS.map(k => {
+        if (k.incoming) {
+          const open = incoming.filter(x => !x.done).length, needs = incoming.filter(x => !x.done && x.next?.needs).length;
+          return `<button class="kind" aria-pressed="${k.key === kind.key}" data-kind="${k.key}" title="${esc(t('{n} open', { n: open }))}">${esc(k.label)} <b>${incoming.length}</b>${needs ? `<span class="kind-needs">${needs}</span>` : ''}</button>`;
+        }
         const of = found.filter(k.test), kp = pending.filter(k.test);
         const needs = of.filter(isNeeds).length + kp.length;
         return `<button class="kind" aria-pressed="${k.key === kind.key}" data-kind="${k.key}">${esc(k.label)} <b>${of.length + kp.length}</b>${
           needs && k.key !== 'all' ? `<span class="kind-needs" title="${esc(t('{n} need you', { n: needs }))}">${needs}</span>` : ''}</button>`;
       }).join('');
+      $('tabs').style.display = kind.incoming ? 'none' : '';
+      if (kind.incoming) {
+        $('confirmations').innerHTML = '';
+        const list = [...incoming].sort((a, b) => (a.done - b.done) || (a.done ? (b.doneAt || '').localeCompare(a.doneAt || '') : (b.antVartu?.date || '').localeCompare(a.antVartu?.date || '')));
+        $('trucks').innerHTML = list.length ? list.map(incomingHtml).join('')
+          : `<div class="card empty"><strong>${t('No incoming trucks.')}</strong>${t('An ANT VARTU email from the Ro-Ro dispatch puts a truck here by itself, at every mail check.')}</div>`;
+        return;
+      }
       const shown = found.filter(kind.test);
       const pendingShown = pending.filter(kind.test);
       const heldShown = held.filter(h => matches(h, q) && kind.test(h));
@@ -424,6 +478,166 @@
       if ($('search').value.trim()) activeTab = 'all';
       render();
     });
+
+    // ── Incoming trucks ──────────────────────────────────────────────────
+    async function loadIncoming() {
+      try {
+        const d = await getJson('/incoming');
+        if (d.status === 'ok') { incoming = d.trucks; render(); if (currentIncoming && $('incomingDialog').classList.contains('open') && !inDirty) showIncoming(incoming.find(x => x.id === currentIncoming.id) || currentIncoming); }
+      } catch { /* next time */ }
+    }
+    setInterval(loadIncoming, 60 * 1000);
+    let currentIncoming = null, inDirty = false;
+    const fileUrl = (x, f) => `/incoming/${encodeURIComponent(x.id)}/files/${encodeURIComponent(f.name)}`;
+
+    function showIncoming(x) {
+      currentIncoming = x; inDirty = false;
+      $('inTitle').innerHTML = `<span class="mono">${esc(x.plates || '—')}</span> ${x.done ? `<span class="ok" style="font-size:15px">${t('Done')}</span>` : ''}`;
+      const tr = x.transit || {};
+      const group = (src, title) => {
+        const fs = (x.files || []).filter(f => f.source === src);
+        return `<div><label>${esc(title)}</label>${fs.length ? fs.map(f => `<a class="btn small" href="${fileUrl(x, f)}" target="_blank" rel="noopener">${esc(f.label || f.filename)}</a>`).join(' ') : `<span class="muted" style="font-size:13px">${t('none yet')}</span>`}</div>`;
+      };
+      const reply = x.eu ? `<div class="muted" style="font-size:13px">${t('EU goods: the invoice is not sent to the dispatch.')}</div>`
+        : x.reply?.sentAt
+        ? `<div class="ok" style="font-size:13px">${esc(t('Invoice sent to the dispatch {when}', { when: new Date(x.reply.sentAt).toLocaleString('lt-LT') }))}${x.reply.to ? ' — ' + esc(x.reply.to) : ''}</div>`
+        : x.invoice ? `<div id="inReply" class="release-box" style="font-size:13px">${t('Loading the reply…')}</div>`
+        : `<div class="muted" style="font-size:13px">${t("The reply is prepared once Yara's invoice is found.")}</div>`;
+      $('inBody').innerHTML = `
+        <div class="grid3">
+          <div><label for="inCmr">CMR number (LT …)</label><input id="inCmr" class="mono" value="${esc(x.cmrNumber || '')}" /></div>
+          <div><label for="inPlates">Plates</label><input id="inPlates" class="mono" value="${esc(x.plates || '')}" /></div>
+          <div><label>MRN</label><div class="mono" style="padding-top:6px">${esc(tr.mrn || '—')}</div></div>
+        </div>
+        <div class="grid3">
+          ${(x.eu ? ['VZT', 'PRK'] : ['VZT', 'PRK', 'BDK']).map(k => `<div><label for="in${k}">${k}</label><input id="in${k}" class="mono" placeholder="YYMMDD-NNNNNN-${k}" value="${esc(x.kipis?.[k] || '')}" /></div>`).join('')}
+          <div><label for="inEu">${t('Goods')}</label><select id="inEu"><option value="0" ${x.eu ? '' : 'selected'}>${t('Non-EU (T1): invoice, BDK')}</option><option value="1" ${x.eu ? 'selected' : ''}>${t('EU: no invoice, no BDK')}</option></select></div>
+        </div>
+        <div><label>${t('Sender → receiver')}</label><div style="font-size:13px">${esc(tr.sender?.name || '—')} (${esc(tr.sender?.country || '')}) → ${esc(tr.consignee?.name || '—')}, ${esc([tr.consignee?.street, tr.consignee?.number, tr.consignee?.postcode, tr.consignee?.city, tr.consignee?.country].filter(Boolean).join(' '))}</div></div>
+        <div><label>${t('Goods — name as on the Title Page and in KIPIS')}</label>${(tr.items || []).map((i, n) => `<div class="grid3" style="margin-bottom:4px"><input data-item="${n}" value="${esc(i.name || '')}" /><div style="font-size:13px;padding-top:6px">${esc(i.packages)} ${t('pallets')} · ${Number(i.gross || 0).toLocaleString('lt-LT')} kg</div><div><input data-hs="${n}" class="mono" placeholder="HS (6)" title="${esc(t('HS code, 6 digits'))}" value="${esc(i.hs || '')}" /></div></div>`).join('') || `<span class="muted" style="font-size:13px">${t('Not read yet')}</span>`}</div>
+        <div><label>${x.eu ? t('KIPIS — PortSystem fills the VZT and PRK up to Saugoti; you press Pateikti') : t('KIPIS — PortSystem fills the VZT, PRK and BDK up to Saugoti; you press Pateikti')}</label>
+          ${x.kipisProblem ? `<div class="err" style="font-size:13px">${esc(t('Stopped: {why}', { why: x.kipisProblem }))}</div>` : ''}
+          <div style="font-size:13px">${(x.eu ? ['VZT', 'PRK'] : ['VZT', 'PRK', 'BDK']).map(k => x.kipis?.[k] ? `${k} <span class="mono">${esc(x.kipis[k])}</span> ${esc(x.kipisStatus?.[k] || '')}${x.kipisBy?.[k] ? ' (PortSystem)' : ''}` : '').filter(Boolean).join(' · ') || '&nbsp;'}</div>
+          ${x.done ? '' : `<div class="row" style="justify-content:flex-start"><button class="btn small" id="inKipisBtn">${x.kipisProblem ? t('Try again') : t('Fill in KIPIS now')}</button></div>`}</div>
+        ${group('dispatch', t('From the dispatch (ANT VARTU)'))}
+        ${group('client', t('From Yara'))}
+        ${group('ours', t('Ours'))}
+        <div class="row" style="justify-content:flex-start"><button class="btn" id="inTitleBtn">${x.titlePage ? t('Make the Title Page again') : t('Make the Title Page')}</button>${x.titlePage && !x.eu && x.titlePage.bdk !== (x.kipis?.BDK || null) ? `<span class="warn" style="font-size:12px">${t('BDK changed since it was made')}</span>` : ''}</div>
+        <div><label>${t('Reply to ANT VARTU')}</label>${reply}</div>
+        <div><label>${t('PRK to the dispatch')}</label>${dispatchHtml(x)}</div>
+        <details><summary style="font-size:12px;color:var(--steel);cursor:pointer">${t('History')}</summary><div style="font-size:12px">${(x.history || []).map(h => `<div>${esc(new Date(h.at).toLocaleString('lt-LT'))} — ${esc(h.text)}</div>`).join('')}</div></details>`;
+      $('inDoneBtn').textContent = x.done ? t('Reopen') : t('Mark done');
+      $('inStatus').textContent = '';
+      $('inBody').querySelectorAll('input').forEach(i => i.addEventListener('input', () => { inDirty = true; }));
+      $('inEu').addEventListener('change', () => saveIncoming(false));
+      $('inTitleBtn').onclick = () => incomingAction('title-page', t('Title Page made.'));
+      const kb = $('inKipisBtn'); if (kb) kb.onclick = () => incomingAction('kipis', t('KIPIS step done.'));
+      if (!x.reply?.sentAt && x.invoice) loadReply(x);
+      const eb = $('inEmailBtn'); if (eb) eb.onclick = () => openIncomingEmail(x);
+      $('incomingDialog').classList.add('open');
+    }
+
+    function dispatchHtml(x) {
+      const sentLine = d => `<div class="${d.prk === x.kipis?.PRK ? 'ok' : 'muted'}" style="font-size:13px">${esc(t('PRK {prk} sent {when}', { prk: d.prk, when: new Date(d.sentAt).toLocaleString('lt-LT') }))} — ${esc(d.to)}${d.prk === x.kipis?.PRK ? '' : ' ' + esc(t('(PRK since annulled)'))}</div>`;
+      const earlier = [...(x.dispatchEarlier || []), ...(x.dispatch?.sentAt && x.dispatch.prk !== x.kipis?.PRK ? [x.dispatch] : [])].map(sentLine).join('');
+      if (x.dispatch?.sentAt && x.dispatch.prk === x.kipis?.PRK) return earlier + sentLine(x.dispatch);
+      if (!x.kipis?.PRK) return earlier + `<div class="muted" style="font-size:13px">${t('Once the PRK number is in.')}</div>`;
+      return earlier + `<button class="btn go small" id="inEmailBtn">${t(x.dispatch?.sentAt ? 'Send the corrected PRK' : 'Send email')}</button>`;
+    }
+
+    // The dispatch email for an incoming truck, in the same window as a loading truck's: PRK attached.
+    let inEmail = null;
+    async function openIncomingEmail(x) {
+      inEmail = x; dispatchCurrent = null;
+      $('dispatchTitle').textContent = t('Dispatch email') + ' — ' + (x.plates || '');
+      $('dispatchWarn').innerHTML = '';
+      $('dispatchStatus').textContent = t('Fetching the PRK from KIPIS…');
+      $('dispatchPdf').textContent = ''; $('dispatchCmr').textContent = '';
+      $('dispatchTomorrowWrap').style.display = 'none';
+      $('dispatchSend').disabled = true;
+      $('dispatchModal').classList.add('open');
+      const pdf = await postJson(`/incoming/${encodeURIComponent(x.id)}/prk-pdf`).catch(err => ({ status: 'error', message: err.message }));
+      if (pdf.status !== 'ok') { $('dispatchStatus').innerHTML = `<span class="err">${esc(pdf.message)}</span>`; }
+      else { incoming = incoming.map(y => y.id === pdf.truck.id ? pdf.truck : y); inEmail = pdf.truck; render(); }
+      // Always Ro-Ro: the incoming trucks unload at the Ro-Ro terminal. The window is shared with the
+      // loading trucks, so the selector may still show the last loading truck's terminal (KKT).
+      await fillIncomingEmail('roro', true);
+    }
+    async function fillIncomingEmail(terminal, withText) {
+      const d = await getJson(`/incoming/${encodeURIComponent(inEmail.id)}/dispatch?terminal=${terminal}`);
+      if (d.status !== 'ok') { $('dispatchStatus').innerHTML = `<span class="err">${esc(d.message)}</span>`; return; }
+      const m = d.dispatch;
+      $('dispatchTerminal').value = m.terminal;
+      $('dispatchTo').textContent = m.to.join(', ');
+      $('dispatchCc').textContent = m.cc.join(', ');
+      if (withText) { $('dispatchSubject').value = m.subject; $('dispatchText').value = m.text; }
+      $('dispatchSig').innerHTML = m.signature || ''; $('dispatchSigWrap').style.display = m.signature ? '' : 'none';
+      if (m.pdf) { $('dispatchPdf').textContent = m.prk + '.pdf'; $('dispatchPdf').href = `/incoming/${encodeURIComponent(inEmail.id)}/files/${encodeURIComponent(m.pdf)}`; }
+      if (m.sent) $('dispatchWarn').innerHTML = `<div class="warn">${esc(t('Already sent {when}', { when: new Date(m.sent.sentAt).toLocaleString('lt-LT') }))}</div>`;
+      $('dispatchSend').disabled = !m.pdf || !!m.sent;
+      if (m.pdf && !m.sent) $('dispatchStatus').textContent = '';
+    }
+
+    async function loadReply(x) {
+      const d = await getJson(`/incoming/${encodeURIComponent(x.id)}/reply`).catch(err => ({ status: 'error', message: err.message }));
+      const el = $('inReply');
+      if (!el) return;
+      if (d.status !== 'ok') { el.innerHTML = `<span class="err">${esc(d.message)}</span>`; return; }
+      const r = d.reply;
+      const inv = (x.files || []).find(f => f.name === r.attachment);
+      el.innerHTML = `<div>To: <b>${esc(r.to.join(', '))}</b> · Cc: ${esc(r.cc.join(', '))}</div><div>${esc(r.subject)}</div>
+        <textarea id="inReplyText" rows="2" style="margin:6px 0">${esc(r.text)}</textarea>
+        <div>${t('Attachment')}: ${inv ? `<a href="${fileUrl(x, inv)}" target="_blank" rel="noopener">${esc(inv.label)}</a>` : 'saskaita.pdf'}</div>
+        <div class="row"><button class="btn go small" id="inSendBtn">${t('Send')}</button></div>`;
+      $('inSendBtn').onclick = async () => {
+        if (!confirm(t('Send the invoice to {to}?', { to: r.to.join(', ') }))) return;
+        await incomingAction('reply/send', t('Sent.'), { text: $('inReplyText').value });
+      };
+    }
+
+    async function incomingAction(path, okText, body) {
+      if (!currentIncoming) return;
+      $('inStatus').textContent = t('Working…');
+      try {
+        if (inDirty && path !== '') { const s = await saveIncoming(true); if (!s) return; }
+        const d = await postJson(`/incoming/${encodeURIComponent(currentIncoming.id)}${path ? '/' + path : ''}`, body);
+        if (d.status !== 'ok') { $('inStatus').innerHTML = `<span class="err">${esc(d.message)}</span>`; return; }
+        toast('ok', okText);
+        incoming = incoming.map(x => x.id === d.truck.id ? d.truck : x);
+        render(); showIncoming(d.truck);
+      } catch (err) { $('inStatus').innerHTML = `<span class="err">${esc(err.message)}</span>`; }
+    }
+
+    async function saveIncoming(quiet) {
+      const body = { cmrNumber: $('inCmr').value, plates: $('inPlates').value, kipis: {} };
+      for (const k of ['VZT', 'PRK', 'BDK']) if ($('in' + k)) body.kipis[k] = $('in' + k).value;
+      const eu = $('inEu').value === '1';
+      if (eu !== !!currentIncoming.eu) body.eu = eu;
+      body.items = [...$('inBody').querySelectorAll('[data-item]')].map(i => {
+        const hs = $('inBody').querySelector(`[data-hs="${i.getAttribute('data-item')}"]`);
+        return { name: i.value, ...(hs && hs.value.trim() ? { hs: hs.value.trim() } : {}) };
+      });
+      const d = await postJson(`/incoming/${encodeURIComponent(currentIncoming.id)}`, body);
+      if (d.status !== 'ok') { $('inStatus').innerHTML = `<span class="err">${esc(d.message)}</span>`; return null; }
+      incoming = incoming.map(x => x.id === d.truck.id ? d.truck : x);
+      currentIncoming = d.truck; inDirty = false;
+      if (!quiet) { toast('ok', t('Saved.')); render(); showIncoming(d.truck); }
+      return d.truck;
+    }
+
+    $('trucks').addEventListener('click', e => {
+      const em = e.target.closest('[data-incoming-email]');
+      if (em) { const x = incoming.find(y => y.id === em.getAttribute('data-incoming-email')); if (x) openIncomingEmail(x); return; }
+      const el = e.target.closest('[data-incoming]');
+      if (!el) return;
+      const x = incoming.find(y => y.id === el.getAttribute('data-incoming'));
+      if (x) showIncoming(x);
+    });
+    $('inSaveBtn').addEventListener('click', () => saveIncoming(false));
+    $('inDoneBtn').addEventListener('click', () => incomingAction('', currentIncoming.done ? t('Reopened.') : t('Marked done.'), { doneByHand: !currentIncoming.done }));
+    const closeIncoming = () => { $('incomingDialog').classList.remove('open'); currentIncoming = null; };
+    $('inClose').addEventListener('click', closeIncoming);
+    $('incomingDialog').addEventListener('click', e => { if (e.target === $('incomingDialog')) closeIncoming(); });
 
     async function loadPipeline() {
       try {
@@ -544,7 +758,13 @@
       if (act === 'done') {
         if (!confirm(t('Close {plate} by hand?', { plate: order ? order.plate : t('this truck') }))) return;
         el.disabled = true;
-        await postJson('/order/mark-done', { id: el.getAttribute('data-id') });
+        // S80: Done first looks the truck's PRK (and weight) up in KIPIS and ties it.
+        toast('', t('Looking for {plate} in KIPIS…', { plate: order ? order.plate : '' }), true);
+        const r = await postJson('/order/mark-done', { id: el.getAttribute('data-id') });
+        const tie = r && r.tie;
+        if (tie && tie.why) toast('warn', t('{plate} closed. Not tied from KIPIS: {why}', { plate: order ? order.plate : '', why: tie.why }), true);
+        else if (tie && tie.prk) toast('ok', t('{plate} closed — {prk}{kg}', { plate: order ? order.plate : '', prk: tie.prk, kg: tie.kg ? ', ' + tie.kg + ' kg' : '' }));
+        else toast('ok', t('{plate} closed.', { plate: order ? order.plate : '' }));
         loadPipeline();
       }
     });
@@ -632,7 +852,7 @@
         if (s.cargoFilled) parts.push(t('{n} cargo filled in', { n: s.cargoFilled }));
         toast(s.saved || s.prkMarked ? 'ok' : '', parts.join(' · ') + (s.saved ? t(' — filing them now.') : '.'));
       } catch (err) { toast('err', t('Network error: {msg}', { msg: err.message })); }
-      finally { $('recheckBtn').disabled = false; loadPipeline(); loadConfirmations(); loadMail(); setTimeout(loadPipeline, 20000); }
+      finally { $('recheckBtn').disabled = false; loadPipeline(); loadConfirmations(); loadMail(); loadIncoming(); setTimeout(loadPipeline, 20000); }
     });
 
     async function checkMail() {
@@ -846,6 +1066,7 @@
       grossHint();
       $('modalBulkCheck').checked = !!o.bulk;
       $('modalStatus').textContent = o.stage?.group === 'failed' && o.note ? t('Why it stopped: {note}', { note: t(o.note) }) : '';
+      $('modalTodayBtn').style.display = o.later && !['done', 'cancelled'].includes(o.state) ? '' : 'none';
       $('orderDialog').classList.add('open');
       try {
         const res = await fetch('/order-email?' + new URLSearchParams({ id: o.id, plate: o.plate }));
@@ -1066,6 +1287,18 @@
     $('cmrClose').addEventListener('click', closeCmr);
     $('cmrModal').addEventListener('click', e => { if (e.target === $('cmrModal')) closeCmr(); });
     $('modalCmrBtn').addEventListener('click', () => { if (currentOrder) openCmr(currentOrder.id); });
+    // S81: a later day's truck that is coming early goes on today's list.
+    $('modalTodayBtn').addEventListener('click', async () => {
+      const o = currentOrder;
+      if (!o || !confirm(t('Move {plate} to today?', { plate: o.plate }))) return;
+      $('modalTodayBtn').disabled = true;
+      const r = await postJson('/order/move-today', { id: o.id });
+      $('modalTodayBtn').disabled = false;
+      if (r.status !== 'ok') { toast('err', t(r.message || r.error)); return; }
+      toast('ok', t('{plate} moved to today.', { plate: o.plate }));
+      closeOrder();
+      loadPipeline();
+    });
     $('cmrRelease').addEventListener('change', () => cmrDraft && openCmr(cmrDraft.orderId, $('cmrRelease').value));
 
     async function openCmr(id, release, { forPrintStep } = {}) {
@@ -1156,6 +1389,13 @@
       $('dispatchCc').textContent = dispatchCurrent.cc.join(', ');
     }
     $('dispatchTerminal').addEventListener('change', showRecipients);
+    // Move to tomorrow (owner, 2026-12-02): the text opens with RYTOJ (bolded when sent, as for a
+    // truck of tomorrow), and after Send the truck goes to tomorrow's list with its PRK.
+    const RYTOJ_HEAD = /^RYTOJ[ \t]*(\r?\n)*/;
+    $('dispatchTomorrow').addEventListener('change', () => {
+      const el = $('dispatchText'), body = el.value.replace(RYTOJ_HEAD, '');
+      el.value = $('dispatchTomorrow').checked ? 'RYTOJ\n\n' + body : body;
+    });
     $('dispatchCancel').addEventListener('click', () => $('dispatchModal').classList.remove('open'));
     $('dispatchModal').addEventListener('click', e => { if (e.target === $('dispatchModal')) $('dispatchModal').classList.remove('open'); });
 
@@ -1180,7 +1420,7 @@
     // sent by hand take a few seconds, and Send stays off until they are done.
     async function openDispatch(id) {
       const seq = ++dispatchSeq;
-      dispatchCurrent = null;
+      dispatchCurrent = null; inEmail = null;   // a loading truck's email: never the incoming one
       $('dispatchModal').classList.add('open');
       $('dispatchTitle').textContent = t('Dispatch email');
       $('dispatchWarn').innerHTML = '';
@@ -1188,6 +1428,9 @@
       $('dispatchSend').disabled = true;
       ['dispatchTo', 'dispatchCc', 'dispatchPdf'].forEach(x => { $(x).textContent = ''; });
       $('dispatchSubject').value = ''; $('dispatchText').value = '';
+      $('dispatchTomorrow').checked = false;
+      $('dispatchTomorrowWrap').style.display = 'none';
+      $('dispatchTomorrowText').textContent = t('Move to tomorrow');
       try {
         const q = await getJson('/dispatch/preview?quick=1&id=' + encodeURIComponent(id));
         if (seq !== dispatchSeq) return;
@@ -1200,6 +1443,7 @@
         $('dispatchSig').innerHTML = q.signature || '';
         $('dispatchSigWrap').style.display = q.signature ? '' : 'none';
         dispatchCurrent = q;
+        $('dispatchTomorrowWrap').style.display = q.canMoveTomorrow && !q.sent ? 'flex' : 'none';
         showRecipients();
         showDispatchPdf(q);
         dispatchWarnings(q);
@@ -1215,6 +1459,26 @@
         $('dispatchSend').disabled = !!r.sent;
       } catch (err) { if (seq === dispatchSeq) $('dispatchStatus').innerHTML = `<span class="err">${esc(t('Network error: {msg}', { msg: err.message }))}</span>`; }
     }
+    // An incoming truck's email (inEmail) uses this same window; closing it forgets the truck.
+    const endIncomingEmail = () => { inEmail = null; };
+    $('dispatchCancel').addEventListener('click', endIncomingEmail);
+    $('dispatchModal').addEventListener('click', e => { if (e.target === $('dispatchModal')) endIncomingEmail(); });
+    $('dispatchTerminal').addEventListener('change', () => { if (inEmail) fillIncomingEmail($('dispatchTerminal').value, false); });
+    $('dispatchSend').addEventListener('click', async () => {
+      if (!inEmail) return;
+      if (!confirm(t('Send the PRK to {to}?', { to: $('dispatchTo').textContent }))) return;
+      $('dispatchSend').disabled = true;
+      $('dispatchStatus').textContent = t('Sending…');
+      try {
+        const s = await postJson(`/incoming/${encodeURIComponent(inEmail.id)}/dispatch/send`, { terminal: $('dispatchTerminal').value, subject: $('dispatchSubject').value, text: $('dispatchText').value });
+        if (s.status !== 'ok') { $('dispatchStatus').innerHTML = `<span class="err">${esc(s.message)}</span>`; $('dispatchSend').disabled = false; return; }
+        $('dispatchModal').classList.remove('open');
+        toast('ok', t('Email sent to {list}.', { list: s.truck.dispatch.to }));
+        incoming = incoming.map(y => y.id === s.truck.id ? s.truck : y); inEmail = null;
+        render();
+        if (currentIncoming && currentIncoming.id === s.truck.id) showIncoming(s.truck);
+      } catch (err) { $('dispatchStatus').innerHTML = `<span class="err">${esc(err.message)}</span>`; $('dispatchSend').disabled = false; }
+    });
     $('dispatchSend').addEventListener('click', async () => {
       const r = dispatchCurrent;
       if (!r) return;
@@ -1222,10 +1486,12 @@
       $('dispatchSend').disabled = true;
       $('dispatchStatus').textContent = t('Sending…');
       try {
-        const s = await postJson('/dispatch/send', { id: r.id, date: r.date, terminal: $('dispatchTerminal').value, subject: $('dispatchSubject').value, text: $('dispatchText').value });
+        const s = await postJson('/dispatch/send', { id: r.id, date: r.date, terminal: $('dispatchTerminal').value, subject: $('dispatchSubject').value, text: $('dispatchText').value, tomorrow: $('dispatchTomorrow').checked && r.canMoveTomorrow });
         if (s.status !== 'ok') { $('dispatchStatus').innerHTML = `<span class="err">${esc(t(s.message || s.error))}</span>`; $('dispatchSend').disabled = false; return; }
         $('dispatchModal').classList.remove('open');
         toast('ok', t('Email sent to {list}.', { list: s.sentTo.join(', ') }));
+        if (s.moved?.to) toast('ok', t('{plate} moved to tomorrow ({day}).', { plate: r.plate, day: s.moved.to }));
+        else if (s.moved?.error) toast('err', t('Email sent, but not moved to tomorrow: {msg}', { msg: s.moved.error }));
         loadPipeline();
       } catch (err) { $('dispatchStatus').innerHTML = `<span class="err">${esc(t('Network error: {msg}', { msg: err.message }))}</span>`; $('dispatchSend').disabled = false; }
     });
@@ -1236,7 +1502,7 @@
     });
 
     // ── Start, and keep a dashboard left open current ────────────────────
-    loadPipeline(); loadConfirmations(); loadKipisSession(); checkMail();
+    loadPipeline(); loadConfirmations(); loadKipisSession(); checkMail(); loadIncoming();
     loadMail(); loadAutoFile(); loadCleanup(); loadLots(); loadFinished(); loadSync();
     setInterval(() => { loadPipeline(); loadConfirmations(); loadLots(); loadFinished(); }, 60 * 1000);
     setInterval(() => { loadKipisSession(); loadMail(); loadAutoFile(); loadSync(); }, 60 * 1000);

@@ -167,7 +167,7 @@ function withSignature(text) {
 
 // RFC 5322 message, UTF-8 throughout, base64 bodies. With `html`: text/plain and text/html as
 // alternatives, the `inline` images (logo) next to them, then the PDF when given.
-function buildMime({ from, to, cc, subject, text, html, inline = [], attachment, attachments }) {
+function buildMime({ from, to, cc, subject, text, html, inline = [], attachment, attachments, inReplyTo }) {
   const files = [...(attachment ? [attachment] : []), ...(attachments || [])].filter(Boolean);
   const b64lines = buf => buf.toString('base64').replace(/.{1,76}/g, '$&\r\n').trimEnd();
   const enc = s => /^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${Buffer.from(s, 'utf8').toString('base64')}?=`;
@@ -180,6 +180,7 @@ function buildMime({ from, to, cc, subject, text, html, inline = [], attachment,
     `Subject: ${enc(subject)}`,
     `Date: ${new Date().toUTCString().replace('GMT', '+0000')}`,
     `Message-ID: <${crypto.randomUUID()}@${domain}>`,
+    ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`, `References: ${inReplyTo}`] : []),
     'MIME-Version: 1.0',
     `Content-Type: multipart/mixed; boundary="${boundary}"`,
   ];

@@ -252,6 +252,9 @@
     'This truck was already emailed to the terminal today. Send again?': 'Šiam sunkvežimiui laiškas terminalui šiandien jau išsiųstas. Siųsti dar kartą?',
     'Sending…': 'Siunčiama…',
     'Email sent to {list}.': 'Laiškas išsiųstas: {list}.',
+    'Move to tomorrow': 'Perkelti į rytojų',
+    '{plate} moved to tomorrow ({day}).': '{plate} perkeltas į rytojų ({day}).',
+    'Email sent, but not moved to tomorrow: {msg}': 'Laiškas išsiųstas, bet neperkeltas į rytojų: {msg}',
 
     // ── Route stops and truck states ──
     'Order': 'Užsakymas',
@@ -316,6 +319,15 @@
 
     // ── Confirms and prompts ──
     'Close {plate} by hand?': 'Uždaryti {plate} rankiniu būdu?',
+    'Looking for {plate} in KIPIS…': 'Ieškoma {plate} KIPIS…',
+    'Move to today': 'Perkelti į šiandien',
+    "The truck is coming early: put it on today's list, with its PRK and sent email": 'Sunkvežimis atvyksta anksčiau: perkelti į šiandienos sąrašą su jo PRK ir išsiųstu laišku',
+    'Move {plate} to today?': 'Perkelti {plate} į šiandien?',
+    '{plate} moved to today.': '{plate} perkeltas į šiandien.',
+    "{plate} is already on today's list or earlier.": '{plate} jau yra šiandienos ar ankstesnės dienos sąraše.',
+    '{plate} closed. Not tied from KIPIS: {why}': '{plate} uždarytas. Iš KIPIS nesusieta: {why}',
+    '{plate} closed — {prk}{kg}': '{plate} uždarytas — {prk}{kg}',
+    '{plate} closed.': '{plate} uždarytas.',
     'this truck': 'šį sunkvežimį',
     'Block this sender for good? Their waiting orders are cancelled.': 'Blokuoti šį siuntėją visam laikui? Jo laukiantys užsakymai bus atšaukti.',
     'Company name for this sender:': 'Šio siuntėjo įmonės pavadinimas:',

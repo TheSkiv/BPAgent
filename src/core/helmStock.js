@@ -198,11 +198,13 @@ function quantities(block, netKg, bulk) {
 
 function draftLine(l, order) {
   const parts = String(order.loadsFrom?.releaseKey || '').split('|');
-  let consignment = '';
-  try { consignment = require('./cmr').forOrder(order.id)[0]?.number || ''; } catch { /* no register */ }
+  let consignment = '', cmrRelease = '';
+  try { const c = require('./cmr').forOrder(order.id)[0]; consignment = c?.number || ''; cmrRelease = (c && require('./cmr').printedRelease(c)) || ''; } catch { /* no register */ }
   const plateKey = String(order.plate || '').replace(/[\s/\\]+/g, '').toLowerCase();
   const samePlate = lastLineWhere(l, x => String(x.plate || '').replace(/[\s/\\]+/g, '').toLowerCase() === plateKey && x.tipas);
-  const release = order.loadsFrom?.releaseNo || '';
+  // The release on the truck's CMR wins over the one recorded at filing: six UHB Agro trucks with
+  // CMRs on 296792 went into the ledger on 291568, used up (owner, 2026-12-02).
+  const release = (/^\d[\d-]{3,}$/.test(cmrRelease) ? cmrRelease : '') || order.loadsFrom?.releaseNo || '';
   return {
     date: todayString(), dateText: null,
     plate: order.plate, customer: reportSpelling(l, parts[1] || ''),
@@ -294,7 +296,10 @@ function followCmr(order) {
   const mine = [];
   for (const b of l.blocks) for (const x of b.lines) if (x.orderId === order.id && x.source === 'done') mine.push({ block: b, line: x });
   if (!mine.length) return null;
-  const number = require('./cmr').forOrder(order.id)[0]?.number || '';
+  const latest = require('./cmr').forOrder(order.id)[0];
+  const number = latest?.number || '';
+  const onCmr = latest ? String(require('./cmr').printedRelease(latest) || '') : '';
+  const cmrRelease = /^\d[\d-]{3,}$/.test(onCmr) ? onCmr : '';
   if (mine.some(m => m.line.cmr || m.line.editedAt)) {
     console.log(`HELM stock: ${order.plate}'s line(s) were sent or edited — not re-laid from CMR ${number}; check them on the stock page`);
     return null;
@@ -303,7 +308,11 @@ function followCmr(order) {
   const want = w.length ? w.length : 1;
   const sameLayout = mine.length === want && (!w.length || w.every((x, i) => String(mine[i].line.contract) === String(x.release)));
   if (sameLayout && !w.length) {
-    for (const m of mine) m.line.consignment = number || m.line.consignment;
+    // A CMR on one release: the line takes that release too (it may differ from the filing's).
+    for (const m of mine) {
+      m.line.consignment = number || m.line.consignment;
+      if (cmrRelease) m.line.contract = /^\d+$/.test(cmrRelease) ? Number(cmrRelease) : cmrRelease;
+    }
     save(l);
     return { lines: mine.length };
   }

@@ -36,6 +36,17 @@ machine pressing `Pateikti`, with the human check moving to the dispatch email �
 what lets the terminal load a truck. Until the operator explicitly changes this rule, Rule 1
 stands as written.
 
+## RULE 1a — PTA `Patvirtinti`: only on the operator's dashboard click
+
+*Owner decision 2026-12-08 ("Automation, on your click"), for the container Smeltė → Ro-Ro workflow
+(`workflows/container-smelte-to-roro.md`).* Accepting a carrier's PTA (Pavedimai konteinerių
+perdavimui → tick → `Patvirtinti`) is the one confirmation automation may press, and **only**
+when the operator presses "Accept PTA … in KIPIS" on the Containers page (with its confirm box).
+Never on a timer, never from the mail check, never chained after another step, never for a PTA
+the operator did not pick. Code: `KIPIS_skills/Container/containerKipis.js` `acceptPta`, called
+only from `POST /containers/:id/pta/:number/accept`. It runs inside `withAutomation()`; the
+Pateikti guard stays armed, and `Pateikti` / `Anuliuoti` stay human-only (Rules 1 and 7).
+
 ## RULE 2 — Saugoti is the automation boundary
 
 `Saugoti` saves a draft the operator can open, check, submit and print. Saving is safe and

@@ -8,7 +8,7 @@ const gmailRoute    = require('./routes/gmailRoute');
 const { markDone, isDone } = require('./core/doneTracker');
 const { todayString } = require('./core/dateManager');
 const { findCargoInText } = require('./core/cargoList');
-const { refreshCargo, updateOrderFields } = require('./core/ordersExcel');
+const { refreshCargo, updateOrderFields, appendOrderRow } = require('./core/ordersExcel');
 const { getEmailData, findByMessageId } = require('./core/emailCache');
 const { fetchAttachmentBytes, fetchMessage } = require('./core/imapMail');
 const orderStore = require('./core/orderStore');
@@ -18,7 +18,7 @@ const owners      = require('./core/owners');
 const lotRegistry = require('./core/lotRegistry');
 const { fetchStockRows } = require('./core/stockCache');
 const { searchLots, isOurStorage } = require('../KIPIS_skills/PRK/navigateToCargo');
-const { withAutomation, operatorActiveWithin, operatorPateiktiAt } = require('../KIPIS_skills/safePage');
+const { withAutomation, operatorActiveWithin, operatorPateiktiAt, assertNotPateikti } = require('../KIPIS_skills/safePage');
 const prkPdf   = require('../KIPIS_skills/PRK/prkPdf');
 const dispatchEmail = require('./core/dispatchEmail');
 const smtpSend = require('./core/smtpSend');
@@ -103,6 +103,282 @@ app.use('/gmail/emails', (req, res, next) => {
   next();
 });
 app.use('/gmail', gmailRoute);
+app.use('/dev', require('./routes/devRoute'));
+app.post('/incoming/:id/prk-pdf', async (req, res) => {
+  const incomingTrucks = require('./core/incomingTrucks');
+  try {
+    const t = incomingTrucks.get(req.params.id);
+    const number = t.kipis?.PRK;
+    if (!number) return res.json({ status: 'error', message: 'No PRK number yet.' });
+    if (t.prkPdf?.number === number) return res.json({ status: 'ok', truck: t });
+    const notReady = await kipisNotReady();
+    if (notReady) return res.json({ status: 'error', message: notReady });
+    if (!await claimKipisWaiting()) return res.json({ status: 'error', message: KIPIS_BUSY });
+    try {
+      const page = getPage();
+      const pdf = await withAutomation(page, () => prkPdf.fetchPrkPdf(page, number));
+      console.log(`Incoming ${t.plates}: PRK ${number} PDF fetched`);
+      res.json({ status: 'ok', truck: incomingTrucks.attachPrk(t.id, { number, buffer: pdf.buffer }) });
+    } finally {
+      isRunning = false;
+    }
+  } catch (err) {
+    res.json({ status: 'error', message: err.message });
+  }
+});
+// ── Incoming trucks in KIPIS (KIPIS_skills/Incoming, owner 2026-12-07: "Playwright should be
+// doing it") ─ VZT, then PRK from the submitted VZT, each up to Saugoti; the operator presses
+// Pateikti. One call = the truck's next KIPIS action: fill a missing document, or read the status
+// of the one waiting for Pateikti (and, once submitted, fill the next). A run that stops keeps its
+// reason on the truck and is not retried by the timer (Rule 6: a half-known save must not be
+// repeated) — the operator's "Try again" clears it. Every attempt → data/incoming_kipis.jsonl.
+const INCOMING_KIPIS_LOG = path.join(__dirname, '../data/incoming_kipis.jsonl');
+const INCOMING_STATUS_EVERY_MS = 3 * 60 * 1000;
+function incomingKipisNext(t) {
+  if (t.done || t.doneByHand || !t.clientEmail || !t.transit) return null;
+  for (const doc of t.eu ? ['VZT', 'PRK'] : ['VZT', 'PRK', 'BDK']) {
+    if (!t.kipis?.[doc]) return { doc, action: 'fill' };
+    if (!/^(Pateiktas|Patvirtintas|Priimtas sprendimas|Atliktas|Užbaigtas)$/i.test(t.kipisStatus?.[doc] || '')) return { doc, action: 'status' };
+  }
+  return null;
+}
+async function incomingKipisRun(id, actor) {   // the caller holds the KIPIS lock
+  const incoming = require('./core/incomingTrucks');
+  const K = require('../KIPIS_skills/Incoming/incomingKipis');
+  const page = getPage();
+  const log = e => { try { require('fs').appendFileSync(INCOMING_KIPIS_LOG, JSON.stringify({ at: new Date().toISOString(), truck: id, actor, ...e }) + '\n'); } catch { /* never fails the run */ } };
+  const done = [];
+  for (let guard = 0; guard < 3; guard++) {
+    const t = incoming.get(id);
+    const next = incomingKipisNext(t);
+    if (!next) break;
+    const { doc, action } = next;
+    if (action === 'status') {
+      const st = await withAutomation(page, () => K.status(page, t.kipis[doc]));
+      log({ doc, number: t.kipis[doc], status: st });
+      incoming.recordKipis(id, { doc, status: st, text: st !== t.kipisStatus?.[doc] ? `${doc} ${t.kipis[doc]}: ${st}` : null });
+      if (!K.SUBMITTED.test(st)) { done.push(`${doc} ${t.kipis[doc]} is ${st} — waiting for Pateikti`); break; }
+      continue;
+    }
+    try {
+      const r = await withAutomation(page, () => ({ VZT: K.fillVzt, PRK: K.fillPrk, BDK: K.fillBdk })[doc](page, t));
+      // Dangerous goods (UN number on the scans): Pavojingas stays unticked (owner, 2026-12-07).
+      const warn = [doc === 'VZT' ? `receiver ${t.transit.consignee?.name || '?'} (CMR consignee, from the transit document)` : null,
+        doc === 'BDK' ? `LRN ${r.lrn}` : null].filter(Boolean);
+      incoming.recordKipis(id, { doc, number: r.number, status: r.status, saved: true,
+        text: `${doc} draft saved by PortSystem: ${r.number} (${r.status}) — check it and press Pateikti${warn.length ? ' — ' + warn.join('; ') : ''}` });
+      incoming.clearKipisProblem(id);
+      log({ doc, outcome: 'saved', number: r.number, status: r.status, warnings: warn });
+      console.log(`Incoming ${t.plates}: ${doc} draft ${r.number} saved`);
+      done.push(`${doc} ${r.number} saved — check it and press Pateikti`);
+      break;   // the operator checks it first
+    } catch (err) {
+      const reason = err instanceof K.Stop ? err.message : `failed: ${String(err.message).split('\n')[0]}`;
+      incoming.kipisProblem(id, `${doc} — ${reason}`);
+      log({ doc, outcome: 'stopped', reason });
+      console.error(`Incoming ${t.plates}: ${doc} stopped — ${reason}`);
+      throw new Error(`${doc}: ${reason}`);
+    }
+  }
+  return done.join('; ') || 'nothing to do in KIPIS';
+}
+app.post('/incoming/:id/kipis', async (req, res) => {
+  const incoming = require('./core/incomingTrucks');
+  try {
+    const t = incoming.get(req.params.id);
+    if (t.kipisProblem) incoming.clearKipisProblem(t.id);   // the operator's "Try again"
+    const notReady = await kipisNotReady();
+    if (notReady) return res.json({ status: 'error', message: notReady });
+    if (!await claimKipisWaiting()) return res.json({ status: 'error', message: KIPIS_BUSY });
+    try {
+      const message = await incomingKipisRun(t.id, 'dashboard');
+      res.json({ status: 'ok', message, truck: incoming.get(t.id) });
+    } finally {
+      isRunning = false;
+    }
+  } catch (err) {
+    res.json({ status: 'error', message: err.message });
+  }
+});
+// In the shift tick: one KIPIS action for one incoming truck, when the window is free and quiet.
+async function incomingKipisTick() {
+  const incoming = require('./core/incomingTrucks');
+  const now = Date.now();
+  const due = incoming.list().filter(t => {
+    const next = incomingKipisNext(t);
+    if (!next || t.kipisProblem) return false;
+    return next.action === 'fill' || !t.kipisCheckedAt || now - Date.parse(t.kipisCheckedAt) >= INCOMING_STATUS_EVERY_MS;
+  });
+  if (!due.length) return;
+  if (await autoBlocked()) return;
+  if (!claimKipis()) return;
+  try {
+    console.log(`Incoming ${due[0].plates}: ${await incomingKipisRun(due[0].id, 'timer')}`);
+  } catch (err) {
+    console.error('Incoming KIPIS:', err.message);
+  } finally {
+    isRunning = false;
+  }
+}
+app.use('/incoming', require('./routes/incomingRoute'));
+
+// ── Containers Smeltė → Ro-Ro (KIPIS_skills/Container, owner 2026-12-08) ─────────────────────
+// The loading PRK is filled by itself once the PTA is accepted; the PTA's Patvirtinti and the
+// unloading PRK run only on the operator's click. Each stops at Saugoti; Pateikti is the
+// operator's. A stopped run keeps its reason on the container and is not retried by the timer.
+const CONTAINER_KIPIS_LOG = path.join(__dirname, '../data/container_kipis.jsonl');
+const containerLog = e => { try { require('fs').appendFileSync(CONTAINER_KIPIS_LOG, JSON.stringify({ at: new Date().toISOString(), ...e }) + '\n'); } catch { /* never fails the run */ } };
+// One KIPIS job for a container, with the lock already held.
+async function containerKipisRun(id, no, doc, action, actor) {
+  const files = require('./core/containerFiles');
+  const C = require('../KIPIS_skills/Container/containerKipis');
+  const { Stop, status } = require('../KIPIS_skills/Incoming/incomingKipis');
+  const page = getPage();
+  const f = files.get(id);
+  const c = f.containers.find(x => x.no === no);
+  if (!c) throw new Error(`No container ${no}.`);
+  const name = doc === 'load' ? 'loading PRK' : 'unloading PRK';
+  if (action === 'status') {
+    const { status: st, ours } = await withAutomation(page, () => C.prkStatusFor(page, c.kipis[doc], no));
+    containerLog({ file: id, container: no, doc, number: c.kipis[doc], status: st, ours, actor });
+    if (!ours) {
+      files.kipisProblem(id, no, doc, `${c.kipis[doc]} does not carry ${no} — wrong PRK number?`);
+      throw new Error(`${name} ${c.kipis[doc]} is not ${no}'s PRK (its Konteineriai tab does not name it).`);
+    }
+    files.recordKipis(id, no, { doc, status: st, text: st !== c.kipisStatus?.[doc] ? `${name} ${c.kipis[doc]}: ${st}` : null });
+    return `${name} ${c.kipis[doc]}: ${st}`;
+  }
+  try {
+    const r = await withAutomation(page, () => doc === 'load' ? C.fillLoadPrk(page, c) : C.fillUnloadPrk(page, c, { pallets: c.pallets }));
+    files.recordKipis(id, no, { doc, number: r.number, status: r.status,
+      text: `${name} draft saved by PortSystem: ${r.number} (${r.status})${r.from ? ` from ${r.from} / ${r.pvz}` : ''} — check it and press Pateikti${r.warnings.length ? ' — ' + r.warnings.join('; ') : ''}` });
+    containerLog({ file: id, container: no, doc, outcome: 'saved', number: r.number, status: r.status, warnings: r.warnings, actor });
+    console.log(`Container ${no}: ${name} ${r.number} saved`);
+    return `${name} ${r.number} saved — check it and press Pateikti`;
+  } catch (err) {
+    const reason = err instanceof Stop ? err.message : `failed: ${String(err.message).split('\n')[0]}`;
+    files.kipisProblem(id, no, doc, reason);
+    containerLog({ file: id, container: no, doc, outcome: 'stopped', reason, actor });
+    throw new Error(`${name}: ${reason}`);
+  }
+}
+async function withKipisLock(res, fn) {
+  try {
+    const notReady = await kipisNotReady();
+    if (notReady) return res.json({ status: 'error', message: notReady });
+    if (!await claimKipisWaiting()) return res.json({ status: 'error', message: KIPIS_BUSY });
+    try { res.json({ status: 'ok', ...(await fn()) }); }
+    finally { isRunning = false; }
+  } catch (err) { res.json({ status: 'error', message: err.message }); }
+}
+// The Title Page's BDK numbers: PTA → Susiję dokumentai → BDK → Kroviniai, read-only (operator's click).
+// "Track this BL": Playwright opens the carrier's tracking page in a tab of PortSystem's browser,
+// pastes the BL and reads the ETA (owner, 2026-12-08). Only the BL number goes to the carrier.
+app.post('/containers/:id/eta', (req, res) => withKipisLock(res, async () => {
+  const files = require('./core/containerFiles');
+  const f = files.get(req.params.id);
+  try {
+    const r = await require('./core/carrierEta').readEta(getPage().context(), f.carrier, f.bl);
+    containerLog({ file: f.id, outcome: 'eta read', carrier: f.carrier, ...r, actor: 'dashboard' });
+    const file = files.recordEta(f.id, r);
+    return { file, message: r.arrived ? `Discharged at Klaipėda ${r.arrived}` : `ETA ${r.eta}${r.vessel ? ` (${r.vessel})` : ''}` };
+  } catch (err) {
+    containerLog({ file: f.id, outcome: 'eta stopped', carrier: f.carrier, reason: err.message, actor: 'dashboard' });
+    return { file: files.recordEta(f.id, { error: err.message }), message: `ETA not read: ${err.message}`, etaFailed: true };
+  }
+}));
+// The Title Page's BDK numbers, read with the PTA (owner, 2026-12-08: no button of their own):
+// PTA → Susiję dokumentai → BDK → Kroviniai, read-only. Returns a line for the operator's message.
+async function readContainerBdk(page, id, pta) {
+  const files = require('./core/containerFiles');
+  const C = require('../KIPIS_skills/Container/containerKipis');
+  const f = files.get(id);
+  if (f.containers.every(c => c.bdkRef)) return '';
+  try {
+    const r = await withAutomation(page, () => C.readBdkRefs(page, pta, f.containers.map(c => c.no)));
+    containerLog({ file: id, pta, outcome: 'bdk read', bdk: r.bdk, refs: r.refs, missing: r.missing, sample: r.sample, dump: r.dump, actor: 'dashboard' });
+    files.recordBdkRefs(id, r);
+    return r.missing.length ? ` BDK ${r.bdk}: no line for ${r.missing.join(', ')} — type those by hand.` : ` BDK numbers read from ${r.bdk}.`;
+  } catch (err) {
+    containerLog({ file: id, pta, outcome: 'bdk stopped', reason: err.message, actor: 'dashboard' });
+    return ` BDK numbers not read (${err.message}) — type them by hand.`;
+  }
+}
+// The operator's click: accept the PTA in KIPIS (Patvirtinti — RULES.md Rule 1a), fetch its print,
+// and read the containers' BDK numbers.
+app.post('/containers/:id/pta/:number/accept', (req, res) => withKipisLock(res, async () => {
+  const files = require('./core/containerFiles');
+  const C = require('../KIPIS_skills/Container/containerKipis');
+  const { id, number } = req.params;
+  const f = files.get(id);
+  const p = f.ptas.find(x => x.number === number);
+  if (!p) throw new Error(`No PTA ${number} on this file.`);
+  const page = getPage();
+  if (!p.accepted) {
+    try {
+      const r = await withAutomation(page, () => C.acceptPta(page, number));
+      containerLog({ file: id, pta: number, outcome: 'accepted', rows: r.rows, actor: 'dashboard' });
+      files.ptaAccepted(id, number, { text: `PTA ${number} accepted in KIPIS (Patvirtinti, ${r.rows} row(s)) on your click` });
+    } catch (err) {
+      containerLog({ file: id, pta: number, outcome: 'stopped', reason: err.message, actor: 'dashboard' });
+      files.ptaProblem(id, number, `accept stopped: ${err.message}`);
+      throw err;
+    }
+  }
+  let message = `PTA ${number} accepted.`;
+  try {
+    const pdf = await withAutomation(page, () => C.ptaPdf(page, number));
+    files.ptaAccepted(id, number, { pdf, text: `PTA ${number} print saved` });
+  } catch (err) {
+    files.ptaProblem(id, number, `print not fetched: ${err.message}`);
+    message += ` The print was not fetched (${err.message}) — add it with "Add file".`;
+  }
+  message += await readContainerBdk(page, id, number);
+  return { message, file: files.get(id) };
+}));
+// Loading PRK now / Try again / read the status; and the Unloading PRK button.
+app.post('/containers/:id/kipis/:no/:doc', (req, res) => withKipisLock(res, async () => {
+  const files = require('./core/containerFiles');
+  const { id, no, doc } = req.params;
+  if (!['load', 'unload'].includes(doc)) throw new Error('doc must be load or unload');
+  files.clearKipisProblem(id, no, doc);
+  const c = files.get(id).containers.find(x => x.no === no);
+  const action = c?.kipis?.[doc] ? 'status' : 'fill';
+  // A container moved by hand past "Loading PRK — Pateikti" counts as submitted (owner, 2026-12-08).
+  const pastLoad = ['customs', 'roro', 'cmr', 'unloadPrk', 'unloadSubmit', 'dispatch', 'done'].includes(c?.next?.stage);
+  if (action === 'fill' && doc === 'unload' && !pastLoad && !files.SUBMITTED_RE.test(c?.kipisStatus?.load || '')) throw new Error('The loading PRK is not submitted yet.');
+  if (action === 'fill' && doc === 'unload' && !c?.kipis?.load) throw new Error('Type the loading PRK number in the container\'s row first: the Unloading PRK is found from it.');
+  const message = await containerKipisRun(id, no, doc, action, 'dashboard');
+  return { message, file: files.get(id) };
+}));
+app.post('/containers/:id/prk-pdf/:no', (req, res) => withKipisLock(res, async () => {
+  const files = require('./core/containerFiles');
+  const c = files.get(req.params.id).containers.find(x => x.no === req.params.no);
+  const number = c?.kipis?.unload;
+  if (!number) throw new Error('No unloading PRK yet.');
+  if (c.prkPdf?.number === number) return { file: files.get(req.params.id) };
+  const page = getPage();
+  const pdf = await withAutomation(page, () => prkPdf.fetchPrkPdf(page, number));
+  return { file: files.attachPrk(req.params.id, c.no, { number, buffer: pdf.buffer }) };
+}));
+// In the shift tick: one container KIPIS job (fill a loading PRK, or read a draft's status every 3
+// minutes). The ETA comes from the carrier's Arrival Notice email (core/carrierEta.js), not a website.
+async function containerTick() {
+  const files = require('./core/containerFiles');
+  const now = Date.now();
+  const due = files.kipisDue().filter(d => d.action === 'fill' || !d.checkedAt || now - Date.parse(d.checkedAt) >= INCOMING_STATUS_EVERY_MS);
+  if (!due.length) return;
+  if (await autoBlocked()) return;
+  if (!claimKipis()) return;
+  try {
+    console.log(`Container ${due[0].no}: ${await containerKipisRun(due[0].id, due[0].no, due[0].doc, due[0].action, 'timer')}`);
+  } catch (err) {
+    console.error('Container KIPIS:', err.message);
+  } finally {
+    isRunning = false;
+  }
+}
+app.use('/containers', require('./routes/containerRoute'));
 
 let isRunning = false;
 const KIPIS_BUSY = 'Another KIPIS job is running — try again in a moment.';
@@ -775,7 +1051,7 @@ app.get('/dispatch/preview', async (req, res) => {
         terminal: mail.terminal, recipients: BULK_DISPATCH_RECIPIENTS, cc: DISPATCH_CC,
         subject: mail.subject, text: mail.text.replace(/\r\n/g, '\n'), missing: mail.missing,
         pdf: null, sentByHand, sent: order.dispatchSent || null, signature: dispatchEmail.signatureHtml('/bpa-logo.png'),
-        cmr: cmr.forOrder(order.id)[0]?.number || null,
+        cmr: cmr.forOrder(order.id)[0]?.number || null, canMoveTomorrow: fileDate <= todayString(),
       });
     } catch (err) {
       return res.json({ status: 'error', message: err.message });
@@ -813,7 +1089,7 @@ app.get('/dispatch/preview', async (req, res) => {
       subject: mail.subject, text: mail.text.replace(/\r\n/g, '\n'), missing: mail.missing,
       pdf: pdf && { filename: pdf.filename, bytes: pdf.buffer.length },
       sentByHand, sent: order.dispatchSent || null, signature: dispatchEmail.signatureHtml('/bpa-logo.png'),
-      cmr: cmr.forOrder(order.id)[0]?.number || null,
+      cmr: cmr.forOrder(order.id)[0]?.number || null, canMoveTomorrow: fileDate <= todayString(),
     });
   } catch (err) {
     res.json({ status: 'error', message: err.message });
@@ -831,7 +1107,7 @@ app.get('/dispatch/pdf', (req, res) => {
 
 // The operator's Send. Recipients come only from the routing table (terminal: roro | kkt).
 app.post('/dispatch/send', async (req, res) => {
-  const { id, date, terminal, subject, text } = req.body || {};
+  const { id, date, terminal, subject, text, tomorrow } = req.body || {};
   const { order, error } = dispatchOrder(id, date);
   if (error) return res.status(404).json({ error });
   if (order.dispatchSent) return res.json({ status: 'error', message: `Already sent by PortSystem at ${order.dispatchSent.at.slice(11, 16)} UTC.` });
@@ -863,11 +1139,55 @@ app.post('/dispatch/send', async (req, res) => {
     require('fs').appendFileSync(DISPATCH_LOG, JSON.stringify({ ...record, plate: order.plate, orderId: order.id, server: reply }) + '\n');
     // The PDF stays for printing (S46); prepareDispatches drops it once the PRK is printed.
     console.log(`Dispatch email sent: ${order.plate} ${pdf ? pdf.number : '(bulk loading order)'} → ${to.join(', ')} (${reply})`);
-    res.json({ status: 'ok', sentTo: to });
+    let moved = null;
+    if (tomorrow) try { moved = moveToTomorrow(order.id, date); } catch (err) { moved = { error: err.message }; console.error(`Move to tomorrow ${order.plate}:`, err.message); }
+    res.json({ status: 'ok', sentTo: to, moved });
   } catch (err) {
     console.error(`Dispatch email for ${order.plate} failed:`, err.message);
     res.json({ status: 'error', message: `Not sent — ${err.message}` });
   }
+});
+
+// Owner, 2026-12-02: the dispatch email's "Move to tomorrow" tick. After the email went (it says
+// RYTOJ), the truck goes to tomorrow's list with its PRK and sent email (orderStore.moveToDay); its
+// Excel row is copied to tomorrow's file so the CMR still finds the driver. The email is already
+// sent, so a failed move is reported, not thrown. Returns { to, id } or { error }.
+function moveToTomorrow(id, date) {
+  const d = new Date(); d.setDate(d.getDate() + 1);
+  const day = todayString(d);
+  const src = orderStore.getOrder(id, date || undefined);
+  if (!src) return { error: 'Order not found' };
+  if ((orderStore.dateOf(src.id) || '') >= day) return { error: `${src.plate} is already on ${orderStore.dateOf(src.id)}.` };
+  try {
+    const row = dispatchEmail.excelRow(orderStore.dateOf(src.id), src.plateNorm) || {};
+    appendOrderRow({ plate: src.plate, driver: row.Driver || '', cargo: src.cargo, weight: src.weight, sender: src.email?.from || '', received: src.email?.received || '', bulk: src.bulk, date: day });
+  } catch (err) { console.warn(`Move to tomorrow ${src.plate}: Excel row not copied — ${err.message}`); }
+  const { order, error } = orderStore.moveToDay(src.id, day, { actor: 'operator', detail: 'moved to tomorrow with the dispatch email (RYTOJ)' });
+  if (error) { console.warn(`Move to tomorrow ${src.plate}: ${error}`); return { error }; }
+  if (dispatchPdfs.has(src.id)) { dispatchPdfs.set(order.id, dispatchPdfs.get(src.id)); dispatchPdfs.delete(src.id); }
+  console.log(`Moved to tomorrow: ${src.plate} ${src.id} → ${order.id}`);
+  return { to: day, id: order.id };
+}
+
+// S81 (owner, 2026-12-04, NGH350//GM923 listed for 07.12: "need an option to move it to today as
+// he is coming early"): the truck window's "Move to today" for a truck on a later day's list. The
+// truck — PRK, sent email, history — becomes today's record (orderStore.moveToDay); its Excel row
+// is copied to today's file so the CMR still finds the driver.
+app.post('/order/move-today', (req, res) => {
+  const src = req.body?.id && orderStore.getOrder(String(req.body.id));
+  if (!src) return res.status(404).json({ error: 'Order not found' });
+  const day = todayString();
+  if ((orderStore.dateOf(src.id) || '') <= day) return res.json({ status: 'error', message: `${src.plate} is already on today's list or earlier.` });
+  if (src.state === 'filing') return res.json({ status: 'error', message: `${src.plate} is being filed in KIPIS right now — try again in a minute` });
+  try {
+    const row = dispatchEmail.excelRow(orderStore.dateOf(src.id), src.plateNorm) || {};
+    appendOrderRow({ plate: src.plate, driver: row.Driver || '', cargo: src.cargo, weight: src.weight, sender: src.email?.from || '', received: src.email?.received || '', bulk: src.bulk, date: day });
+  } catch (err) { console.warn(`Move to today ${src.plate}: Excel row not copied — ${err.message}`); }
+  const { order, error } = orderStore.moveToDay(src.id, day, { actor: 'operator', detail: 'coming early — moved to today by hand' });
+  if (error) return res.json({ status: 'error', message: error });
+  if (dispatchPdfs.has(src.id)) { dispatchPdfs.set(order.id, dispatchPdfs.get(src.id)); dispatchPdfs.delete(src.id); }
+  console.log(`Moved to today: ${src.plate} ${src.id} → ${order.id}`);
+  res.json({ status: 'ok', id: order.id });
 });
 
 // A10: a truck that stopped on a KIPIS hiccup (never after Saugoti) goes back in line by itself,
@@ -1059,6 +1379,8 @@ async function shiftTick() {
     await prepareDispatches();
     await processPlateAmends();   // S59: a draft whose plates changed while KIPIS was busy
     await processWeightAmends();  // S62: a draft whose weight changed while KIPIS was busy
+    await incomingKipisTick();    // incoming trucks: VZT / PRK drafts, statuses
+    await containerTick();        // containers Smeltė → Ro-Ro: loading PRK drafts, statuses, ETA
   } catch (err) {
     console.error('Shift tick:', err.message);
   } finally {
@@ -1423,6 +1745,50 @@ app.post('/kipis/explore-lot', async (req, res) => {
 
 // Read-only: the HTML around the first element matching ?sel= (up= ancestor levels, default 2),
 // for mapping a KIPIS screen without the operator describing it.
+// ── KIPIS steps for Claude Code (workflows/*.md), this PC only ────────────────────────────────
+// One step per call — open a document by number, click, fill, select, check, press, text — under
+// the KIPIS lock and inside withAutomation(), so the Pateikti guard is armed; every click is also
+// checked by assertNotPateikti(). Pateikti / Anuliuoti stay human-only (RULES.md). Reading the
+// page: GET /kipis/fields.
+const isLoopback = ip => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(ip);
+app.post('/dev/kipis/step', async (req, res) => {
+  if (!isLoopback(req.socket.remoteAddress)) return res.status(403).json({ status: 'error', message: 'This PC only.' });
+  const { action, selector, value, nth = 0, timeout = 15000 } = req.body || {};
+  const notReady = await kipisNotReady();
+  if (notReady) return res.json({ status: 'error', message: notReady });
+  if (!await claimKipisWaiting(30 * 1000)) return res.json({ status: 'error', message: KIPIS_BUSY });
+  const page = getPage();
+  try {
+    const out = await withAutomation(page, async () => {
+      if (action === 'open') return { header: await prkDelete.openDocument(page, String(value || '').trim()) };
+      if (action === 'text') return { text: (await page.locator(selector || 'body').first().innerText({ timeout })).slice(0, 20000) };
+      if (action === 'wait') { await page.waitForLoadState('networkidle', { timeout }); return {}; }
+      if (!selector) throw new Error('selector is required');
+      const el = page.locator(selector).nth(Number(nth) || 0);
+      await el.waitFor({ state: 'visible', timeout });
+      if (action === 'click') { await assertNotPateikti(el); await el.click({ timeout }); }
+      else if (action === 'fill') { await el.fill(String(value ?? '')); await el.press('Tab'); }
+      else if (action === 'select') {
+        const v = String(value ?? '');
+        const opts = await el.locator('option').evaluateAll(os => os.map(o => ({ value: o.value, text: o.textContent.replace(/\s+/g, ' ').trim() })));
+        const hit = opts.find(o => o.text === v || o.value === v) || opts.find(o => o.text.startsWith(v)) || opts.find(o => o.text.includes(v));
+        if (!hit) throw new Error(`No option "${v}" (${opts.length} options)`);
+        await el.selectOption(hit.value);
+      }
+      else if (action === 'check') { await el.setChecked(value !== false && value !== 'false'); }
+      else if (action === 'press') { await assertNotPateikti(el); await el.press(String(value || 'Enter')); }
+      else throw new Error(`Unknown action "${action}"`);
+      await page.waitForLoadState('networkidle', { timeout }).catch(() => {});
+      return {};
+    });
+    res.json({ status: 'ok', url: page.url(), ...out });
+  } catch (err) {
+    res.json({ status: 'error', message: err.message });
+  } finally {
+    isRunning = false;
+  }
+});
+
 app.get('/kipis/html', async (req, res) => {
   if (!kipisOpen()) return res.json({ status: 'error', message: KIPIS_CLOSED });
   try {
@@ -1636,15 +2002,71 @@ app.post('/lots/scan', async (req, res) => {
 });
 
 // Manual override: operator marks an order done directly, bypassing PRK filing.
-app.post('/order/mark-done', (req, res) => {
+// S80 (owner, 2026-12-03: "when I press DONE on plates that have no weight or PRK connected it
+// needs to search for it in KIPIS and then tie them", OAN897//OP577 of 02.12): Mark done first
+// looks the truck up in KIPIS's PRK list (yesterday–today, read-only), ties the PRK it finds
+// (listedPrkFor — the same match the desk uses, so another trip's PRK is not taken) and reads the
+// weight from the PRK's PDF when a person filed it. Then the truck is closed — after the tie, so the
+// HELM ledger's Done line gets the weight. KIPIS closed, busy past 60 s or no PRK found: the truck
+// is still closed, and the answer says why nothing was tied.
+const hasWeight = o => Number(o.loadedKg) > 0 || Number(o.prkFacts?.grossKg) > 0 || Number(o.loadsFrom?.grossKg) > 0
+  || (!o.bulk && Number(o.grossWeight) > 0);
+async function tieFromKipis(order) {
+  const needPrk = !order.docs?.PRK?.number;
+  if (!needPrk && hasWeight(order)) return null;
+  const notReady = await kipisNotReady();
+  if (notReady) return { why: notReady };
+  if (!await claimKipisWaiting(60 * 1000)) return { why: KIPIS_BUSY };
+  try {
+    const page = getPage();
+    let found = null;
+    if (needPrk) {
+      const listed = await readPrkList(page, { full: true });
+      found = listedPrkFor(order, listed);
+      if (!found) return { why: `no PRK for ${order.plate} in KIPIS (yesterday–today) that is not another trip's` };
+      const status = String(found.status || '').split('\n')[0].trim();
+      orderStore.attachDocument(order.id, { type: 'PRK', number: found.number, status }, { actor: 'kipis' });
+      console.log(`Mark done: ${order.plate} (${order.id}) tied to ${found.number} (${status}) from KIPIS`);
+    }
+    const o = orderStore.getOrder(order.id);
+    if (!hasWeight(o) && needsPrkFacts(o)) {
+      const number = o.docs.PRK.number;
+      const pdf = await withAutomation(page, () => prkPdf.fetchPrkPdf(page, number));
+      dispatchPdfs.set(o.id, { number, filename: pdf.filename, buffer: pdf.buffer });
+      orderStore.setPrkPdfFetched(o.id, number);
+      await readPrkFacts(o, pdf.buffer);
+    }
+    const after = orderStore.getOrder(order.id);
+    return { prk: after.docs?.PRK?.number || null, status: after.docs?.PRK?.status || null,
+      kg: Number(after.loadedKg) || Number(after.prkFacts?.grossKg) || Number(after.grossWeight) || null,
+      ...(hasWeight(after) ? {} : { why: `no weight found in PRK ${after.docs?.PRK?.number || ''} — enter it by hand` }) };
+  } catch (err) {
+    console.error(`Mark done: KIPIS lookup for ${order.plate} failed:`, err.message);
+    return { why: `KIPIS lookup failed: ${err.message.split('\n')[0]}` };
+  } finally {
+    isRunning = false;
+  }
+}
+
+app.post('/order/mark-done', async (req, res) => {
   const { id } = req.body;
   if (!id) return res.status(400).json({ error: 'Missing id' });
   const order = orderStore.getOrder(id);
   if (!order) return res.status(404).json({ error: 'Order not found' });
+  const tie = (order.state === 'done' || order.state === 'cancelled') ? null : await tieFromKipis(order);
   // The done list blocks a second PRK for the plate today — not for a truck from yesterday.
   if (orderStore.dateOf(id) === todayString()) markDone(order.plate);
-  orderStore.setState(id, 'done', { actor: 'operator', detail: 'marked done manually' });
-  res.json({ status: 'ok' });
+  orderStore.setState(id, 'done', { actor: 'operator', detail: `marked done manually${tie?.why ? ` — not tied from KIPIS: ${tie.why}` : ''}` });
+  res.json({ status: 'ok', tie });
+});
+
+// S80: a truck already closed with no PRK or weight (closed before S80) — the same lookup, from
+// its window. It stays done.
+app.post('/order/tie-kipis', async (req, res) => {
+  const order = req.body?.id && orderStore.getOrder(String(req.body.id));
+  if (!order) return res.status(404).json({ error: 'Order not found' });
+  const tie = await tieFromKipis(order);
+  res.json({ status: 'ok', tie });
 });
 
 // A truck that is not a real order (an email read as one by mistake — NDR243, "didmaišiai 5
@@ -1658,7 +2080,10 @@ app.post('/order/cancel', (req, res) => {
   if (order.state === 'filing') return res.json({ status: 'error', message: `${order.plate} is being filed in KIPIS right now — try again in a minute` });
   orderStore.setState(order.id, 'cancelled', { actor: 'operator', detail: 'cancelled by hand — not a real truck order' });
   console.log(`Order cancelled by hand: ${order.plate} (${order.id})`);
-  res.json({ status: 'ok' });
+  // S78: a duplicate whose PRK is already submitted hands it to the record of the same truck left.
+  const handed = orderStore.handPrkToTwin(order.id);
+  if (handed.twin) console.log(`PRK ${handed.twin.docs.PRK.number} handed to ${handed.twin.id} (${handed.twin.plate})`);
+  res.json({ status: 'ok', handedTo: handed.twin?.id || null });
 });
 
 app.post('/refresh-cargo', (req, res) => {

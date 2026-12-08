@@ -42,4 +42,10 @@ function terminalFor({ vessel, cargo }) {
   return hit ? 'kkt' : 'roro';
 }
 
-module.exports = { TERMINAL_EMAILS, DISPATCH_RECIPIENTS, BULK_DISPATCH_RECIPIENTS, DISPATCH_CC, terminalFor };
+// Containers moved from Smeltė to the Ro-Ro terminal on a flatrack (owner, 2026-12-08), taken from
+// the office's own emails of 2026-12-07: the customs post that confirms the loading PRKs, and the
+// Ro-Ro people told which containers come on which truck.
+const CUSTOMS_LUB0 = ['lub0@lrmuitine.lt'];
+const CONTAINER_RORO = [TERMINAL_EMAILS.roro, 'lukas@terminalas.lt', 'tadas@terminalas.lt', 'vitalijus@terminalas.lt'];
+
+module.exports = { TERMINAL_EMAILS, DISPATCH_RECIPIENTS, BULK_DISPATCH_RECIPIENTS, DISPATCH_CC, CUSTOMS_LUB0, CONTAINER_RORO, terminalFor };

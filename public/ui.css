@@ -270,3 +270,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--blue); outline: 
   .dialog .grid2, .dialog .grid3 { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* Incoming trucks: a finished one stays on the list, green, at the bottom (owner, 2026-12-07). */
+.truck.incoming-done { background: var(--green-2); opacity: 1; }
+.truck.incoming-done .route .stop.past::before { background: var(--green); border-color: var(--green); }

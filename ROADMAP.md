@@ -691,6 +691,22 @@ Send and the KIPIS MFA code.
   into CMR box 5, Yara as "Inv 0620860510 / DL 697302240 / Kont 30289178". Hence (1) the
   "already on it" check ignores leading zeros, (2) Yara's line is now written the office's way,
   "Inv. … / DL … / Kont. …" (Helm stays "Release N"). Tested against that box-5 text.
+  **Fix 2026-11-30 — printouts cut at the top.** Owner: on paper the text sat slightly higher
+  and the tops of the letters were cut. Screen showed no difference. A print test (same
+  waybill: original / pdf-lib re-save / NZS819 original vs PortSystem's copy) showed only the
+  re-saved files print cut, even with nothing added (NZS819 already carries 256589). Fix: (1)
+  `cmr.printPack` returns a single document's own bytes, no re-save; (2) `releaseStamp.stamp`
+  adds the release as a PDF **incremental update** (`appendStamp`): original bytes untouched, a
+  new version of the last page + font + two content streams + xref section appended. Falls back
+  to the old full re-save (logged) for xref-stream or encrypted files. The merged "Print pack"
+  (CMR + PRK in one file) still re-saves. Checked: NZS819 is sent byte-identical to the email
+  attachment; MPF877's original bytes are kept and "Release 273870" renders under the last line.
+  Owner confirmed: no longer cut. But still higher than the same file printed from the email —
+  Chrome fits the page to the printable area (owner's test: "Actual size" in Chrome's print
+  window matches the email print). So every waybill PortSystem serves (`prepareWaybill`, stamped
+  or not) now gets `/ViewerPreferences /PrintScaling /None` in its catalog, appended the same way
+  (incremental update; a file that cannot be appended to goes out as it came). Checked: NZS819
+  and MPF877 served with it, original bytes kept. **Not yet confirmed on paper.**
 - [x] **S28. PortSystem prints the CMR instead of Avilda — built 2026-11-11, layout approved by the
   owner; first real CMR not printed yet.** For a
   truck with no važtaraštis attached, the office issues a CMR in Avilda, which prints straight to
@@ -1422,6 +1438,37 @@ Send and the KIPIS MFA code.
   - Open: `releaseBook.usedKg` (what is left on a release known only from Helm's email) still
     counts a split truck's whole weight on the release it was filed on; the PRK stays on its one
     lot (both releases are the same ADAROSE lot here).
+  - **2026-12-02 (owner: "it didn't catch the new release for UHB Agro … I did it manually for
+    NLO546").** 296792 was nearly used up and Helm's new 297713 (1.12, in our release book) was
+    never proposed. Three causes, fixed (needs a server restart):
+    1. `releaseStamp.releasesFor` matched only the filed release line (seller|buyer|vessel|
+       product); 297713 has no vessel in the book, so the CMR never saw it and `splitFor` found
+       no release to go on to. A vessel-less book release of the same seller, buyer and product
+       now belongs to the filed line, with its vessel.
+    2. `owners.resolveOrder` recorded the merged line's first number as `releaseNo` — 291568,
+       used up — on every UHB DAP truck. It now records the first release of the line with
+       anything left (`startsOn`): 296792 today, 297713 once that is gone.
+    3. The HELM ledger took `releaseNo`, so six trucks of 1–2.12 (CMRs on 296792) went onto
+       291568 (now −266 520 kg). `helmStock.draftLine` now takes the release on the truck's CMR
+       first; `followCmr` sets a one-release CMR's release on the line too.
+    - Checked on NLO546//GY497 with 1 620 kg left on 296792: the draft is "Release 296792 /
+      297713", 1 620 + 25 280 kg — what the owner typed by hand.
+    - The six ledger lines of 1–2.12 on 291568 stay as they are (owner, 2026-12-02: "everything
+      else that was done before is correct"). Only two CMRs were corrected by hand: NLO546's
+      split and OAN897//OP577's box 5 (drafted on 296792, printed "Release 297713").
+    - Box 5 as printed now names the CMR's release (`cmr.printedRelease`: a box 5 of one
+      "Release N" wins over the draft's `releaseId`); the ledger takes it on Done and on
+      `followCmr`. OAN897's line l7026 was set to 297713 that way.
+    - Same day, NUF141//FC270 was still filed and its CMR drafted on 296792 (owner: "still
+      putting the old one"): the stock server kept showing 28 t left on 296792 after NLO546
+      finished it. Releases of one line are now used in order: once the HELM ledger has a truck
+      on a later release, earlier ones are finished (`owners.lastUsedIndex`), both for the
+      release recorded at filing (`startsOn`) and the CMR draft's default. Checked: filing →
+      297713; CMR drafts for NUF141 and NBU691 → "Release 297713".
+    - Open: 296792 is in neither our release book nor the
+      ledger's release list, so what it had left came from the stock server, which lags
+      (28 120 kg shown; 1 620 kg was true); a release we know only from the stock server cannot
+      be split on time.
 - [~] **S73. CMR box 3: country and the unloading place's phone — 2026-11-27 (owner: "we should
   add the country to it when we write it. And a phone number if one is present for the unloading
   place in the email. make sure the phone number is for unloading place and not just one from the
@@ -1567,6 +1614,74 @@ Send and the KIPIS MFA code.
     after that) as the first line of a later-day truck's email, bagged and bulk. `withSignature`
     sends that line in bold in the HTML part. It is part of the editable text, so the operator
     can remove it. Checked: KTU519's preview starts with RYTOJ; today's trucks have no marker.
+- [x] **S81. Move to today; a later day's truck finds its email — 2026-12-04 (owner, NGH350//GM923
+  listed for 07.12: "need an option to move it to today as he is coming early. Also the
+  Vaztarastis wasn't saved").** The važtaraštis was saved — with the email, in the 04.12 email
+  store. `findByMessageId` looked only in the order's day ±1 (07.12, 06.12, 08.12), so a truck
+  whose email gives a later day (S64c) lost its važtaraštis and Print offered a CMR. Now it also
+  looks in the last 14 days' stores. The truck window has **Move to today** for a truck on a later
+  day's list (`/order/move-today` → `orderStore.moveToDay`: PRK, sent email and history go with
+  it; Excel row copied to today's file; the PDF in memory follows). Checked: NGH350 moved to
+  2026-12-04-021 (submitted, 261204-001276-PRK Patvirtintas, email sent), its print pack gives
+  the važtaraštis × 1. The button itself is not yet pressed from the dashboard.
+- [x] **S80. Done looks the truck up in KIPIS and ties its PRK and weight — 2026-12-03 (owner:
+  "when I press DONE on plates that have no weight or PRK connected it needs to search for it in
+  KIPIS and then tie them", OAN897//OP577 of 02.12).** `/order/mark-done` now runs `tieFromKipis`
+  first: when the truck has no PRK, it reads KIPIS's PRK list (yesterday–today, read-only) and
+  ties the one `listedPrkFor` gives (another trip's PRK is not taken); when it still has no weight
+  and the PRK was filed by a person, it fetches the PRK's PDF and reads the gross weight
+  (`readPrkFacts`). Then it closes the truck — after the tie, so the HELM ledger's Done line has
+  the weight. KIPIS closed/logged out, busy past 60 s, nothing found: the truck is still closed and
+  the toast and history say why. `/order/tie-kipis` does the same for a truck already closed (no
+  button yet). Checked live: OAN897's second trip (release 297713) — KIPIS has only the first
+  trip's 261202-006649-PRK, so nothing tied (correct; that truck's PRK is still to be found, a
+  person looks); HDD880//LR932 and MEB617//CY296 (closed by the terminal's copy without a PRK) tied
+  to 261203-000881 and 261202-000757, 24 040 kg each. The Done click now takes ~20 s (toast shows
+  "Looking for … in KIPIS"). Not yet pressed from the dashboard.
+- [x] **S79. An email moved in the mailbox is still found — 2026-12-03 (owner, BI297JL//BI674HX:
+  "it is trying to create a CMR, but there is a vaztarastis for it").** The truck's email
+  (Važtaraštis-1217.pdf) was stored as UID 127486, but the INBOX's messages of 01–02.12 had been
+  moved out and back (UIDVALIDITY unchanged), so it was now UID 128354. The attachment fetch
+  failed, `transportDocsFor` silently left it out, and the Print step opened the CMR window. 32 of
+  the 45 orders of 02–03.12 pointed at a UID that was gone. Now `imapMail.currentUid`: a UID that
+  finds nothing is looked up again by the stored email's sent time + subject (email store, last
+  14 days) and remembered for the run; `findAttachmentBuffer` and `fetchMessage` use it (the
+  order keeps its old id). Checked against the mailbox: the waybill PDF comes back, 45 of 45
+  orders resolve. Open: who/what moves the messages (a mail client rule, an archive run) — not
+  known; the intake's seen-list is by UID too, so watch for a moved message being read as new.
+- [x] **S78. A cancelled duplicate hands its submitted PRK to the truck left — 2026-12-03 (owner:
+  "BI297JL//BI674HX was doubled, I cancelled one, but now the other one doesn't see KIPIS
+  status").** The truck was read twice (Agrokoncernas 01.12 and Jukagros' "RE:" 02.12): 2026-12-02-004
+  had our draft 261201-001894, 2026-12-03-001 had 261203-001181. The operator cancelled 003-001 and
+  pressed Pateikti on its PRK; the sync kept updating the cancelled record (it owned the number)
+  and the truck left showed only its stale draft. Fixed by hand the same day (001181 moved to
+  002-004, Submitted; 001894 deleted by the sweep). Now `orderStore.handPrkToTwin` does it: a
+  record cancelled by hand whose PRK is Pateiktas/Patvirtintas/loaded hands it to the one open
+  record of the same plate (work days), with moveToDay's "taken to … its PRK … goes with it" note
+  (so `handedOnDraft`, the sync and the cleanup follow it). The twin's own Ruošiamas draft becomes
+  `ourDraft` and is deleted by the sweep. Called on `/order/cancel` and in `applyKipisList` when
+  the sync sees a cancelled record's PRK submitted (the incident's order: Pateikti came after
+  the cancel). Skipped, left to a person: a Ruošiamas PRK (the cleanup handles it), more than one
+  open twin, a twin filing or waiting for sender confirmation, a twin with a PRK of its own that is
+  not our unsubmitted draft. Tested on scratch data (incident replay + 5 skip/give cases); not
+  yet seen live.
+- [x] **S77. A dated loading line puts a truck on its day — 2026-11-30 (owner: "MA3908 scheduled
+  for tomorrow is not showing up").** Linas Agro's emails give the day on a line above the plates,
+  with a time after it: "Numatomas transporto atvykimo laikas pakrovai: 2026-12-01 09:00". The
+  date check read only the plate's own line and the lines below it, so MA3908//A396H (and MD5293,
+  KV6565, OT351, UI45, MMC540) went on 30.11. `loadDay` now also takes a date from any line of the
+  email's own text that has a loading word (`LOADING`), a trailing HH:MM allowed. It comes after the
+  plate line and the subject, and before weekdays and "rytoj". **Owner's decision, made knowing
+  the cost:** 3 of those 6 trucks (MD5293, KV6565, OT351) were actually loaded on 30.11, a day early.
+  With this rule a truck like that waits on the Tomorrow tab with no PRK until someone presses
+  **To today**. Checked on all cached emails: 30.11-dated Linas Agro mails stay on today and the
+  six 01.12 ones go to 01.12. Server restarted 17:29. Not yet seen live: a new Linas Agro email for
+  tomorrow landing on the Tomorrow tab.
+  - **Moved by hand (owner: "Yes, move both")**: the two still open, UI45//A432D (2026-11-30-038)
+    and MMC540//NG345 (-040), became 2026-12-01-001 / -002 with their Ruošiamas drafts
+    261130-005935-PRK / 261130-007080-PRK, plus rows in `2026-12-01_orders.xlsx`. The 30.11
+    records are cancelled "taken to 2026-12-01 … goes with it" (`handedOnDraft` true). `/pipeline`
+    lists both under `later`. Nothing was done in KIPIS.
 - [x] **S64b. "Rytoj" puts a truck on tomorrow — 2026-11-24 (owner: "KTU519/FD377 is not showing
   up in tomorrows").** KTU519//FD377 loaded in the morning (2026-11-24-004, closed by the
   terminal's email, so no PRK number on it). Agrokoncernas's 15:23 email "KRAUSIS RYTOJ" ordered it
@@ -1860,6 +1975,40 @@ Send and the KIPIS MFA code.
     by `prkNumbersFiled` (watcher and 2-day cleanup follow today's order) and by `listedPrkFor`'s
     other-trips set. A submitted PRK is still refused. Syntax-checked, server restarted; not yet
     run: MEO429's To today in the browser.
+  - [~] **To today automatically — 2026-12-02 (owner: "if we have an email sent today for an order
+    from yesterday it should automatically be moved to today").** `autoFromYesterday()`
+    (`gmailRoute.js`) does the To today move inside the mail check: an email **sent today**, with no
+    later day of its own, from a **confirmed** sender of the same company (domain) names a plate of
+    exactly one open truck of yesterday, and nothing open today shares a plate. Yesterday's record
+    is cancelled ("taken to today … is about it"); the new email's order becomes today's, with
+    cargo / weight / driver / unloading taken from yesterday where the email leaves them out, and a
+    Ruošiamas draft carried (only when the plates are the same — the draft holds them). Left
+    alone: a submitted PRK, a KIPIS-made truck, an unconfirmed sender (the button stays for those),
+    two or more matches, the same email reprocessed. If today's save fails, yesterday's record is
+    reopened as it was. Tested with a stubbed store (10 cases, scratch script); not yet seen on a
+    real email after a restart.
+  - [~] **To today keeps an ordered gate pass — 2026-12-02 (owner, KTB031//TO224).** A bulk truck of
+    01.12 at `gate_pass_ordered` (dispatch email sent 14:25) went to the From yesterday tab (no PRK,
+    so not carried), where its weight cannot be entered (`/order/loaded-weight` writes today's
+    Excel only); To today then made today's record at `ready` without the gate pass, so no weight
+    step either. Now both To today and the automatic move carry `gatePass` (`gatePassOf()`):
+    today's record gets yesterday's `dispatchSent` (`orderStore.carryDispatchSent`, so the email is
+    not sent again) and goes to `gate_pass_ordered` → Enter the loaded weight. KTB031's record of
+    today (2026-12-02-012) was repaired by hand the same way. Open: a gate-pass truck could stay on
+    today's desk instead of From yesterday (`staleTrucks.isCarried`) — not changed.
+  - [~] **Move to tomorrow from the dispatch email — 2026-12-02 (owner: MML748//SN218 and
+    MML743//SN216 moved to tomorrow after Pateikti).** The dispatch email dialog has a "Move to
+    tomorrow" tick (shown for a truck of today or earlier, before its email is sent). Ticking puts
+    `RYTOJ` + a blank line at the top of the text (unticking removes it; bolded when sent). After
+    Send, `/dispatch/send` (`tomorrow: true`) calls `moveToTomorrow`: the Excel row is copied to
+    tomorrow's file (driver for the CMR), then `orderStore.moveToDay` copies the record (PRK,
+    `dispatchSent`, loadsFrom, history) to tomorrow under a new id and cancels today's with "taken
+    to <day> (<id>) — its PRK <n> goes with it". `handedOnDraft` now also matches "its PRK <n>", so
+    the KIPIS sync, `listedPrkFor` and the cleanup follow the PRK to tomorrow's record. The cached
+    PRK PDF moves too. Tomorrow's record closes on the terminal's copy like other later-day trucks
+    (`laterSent`). A failed move after a sent email shows as a toast, not "Not sent". Store logic
+    tested on a scratch data folder (10 checks); dialog checked in Chrome without sending. Not yet
+    seen end-to-end on a real Send.
 - [~] **Morning close of yesterday's leftovers — BUILT 2026-11-17, WITHDRAWN 2026-11-20 (see above).** Nobody always tells
   us a truck was cancelled or never came, so yesterday's unfinished trucks (NCD129, LBR683,
   LID098 on 17.11) stayed on the desk. Now, once each morning from 06:00 local,
@@ -2205,6 +2354,169 @@ auto-add themselves there. This closes that gap before any autonomous filing goe
 - **Far down the line:** if rebuilt, prefer a *deterministic* task generator (derive the same
   list from order state with rules) as a token-saving default, keeping the LLM as an optional
   enrichment.
+
+## Containers Smeltė → Ro-Ro (BL files)  *(BUILT 2026-12-08 — KIPIS steps not yet run live)*
+*Owner's request 2026-12-08.* Workflow: `workflows/container-smelte-to-roro.md`. KIPIS steps:
+`KIPIS_skills/Container/steps.md`. Dashboard: **Containers** page.
+
+**Done:**
+- One file per BL, with a row per container.
+- The mail check reads, for each BL: plates, PTAs, attachments (all open from the page), the BL
+  scan (OCR) and MSC's Arrival Notice (ETA, vessel, kg).
+- BLs found in mail wait for **Track this BL**.
+- A container turns red when it has no plates on or after the ETA.
+- Title Page (Nitrabor template), one per BL with all its containers (owner, 2026-12-08). The
+  list wraps and the rows shrink, so 14 containers still fit on one page. CMR per truck.
+- PTA accept on the operator's click (RULES.md Rule 1a, owner 2026-12-08).
+- Loading PRK up to Saugoti, on the shift timer or "Fill now".
+- Unloading PRK (Iškrovimo PRK) on the operator's button.
+- Previews of the customs, Ro-Ro and dispatch emails, sent on the operator's Send.
+
+**ETA decision (2026-12-08):**
+- MSC's API needs company onboarding, and Hapag's API needs registration. Neither has an MCP.
+- msc.com returns 403 to an automated browser. We do not work around it.
+- The ETA therefore comes from the Arrival Notice email, or is typed by hand.
+
+**Open:**
+- [ ] First live run of acceptPta, fillLoadPrk and fillUnloadPrk on MSMU1494481 and MSBU1886869
+  (expected 2026-12-09). Verify the PTA print path, the "Vietų" column and the menu labels.
+- [x] Stage picker per container (owner, 2026-12-08) for work done outside PortSystem.
+  Moving a container to a stage marks the stages before it done; past "Accept PTA" it marks the
+  PTA accepted. Code: `STAGES` / `nextStep` in `containerFiles.js`.
+- [x] MEDUJW175452 set by the owner's word (2026-12-08): MEDU5906388 is unloaded (Done, loading
+  PRK 261207-007727) and MSBU3139559 is on the way (loading PRK 261207-007733, waiting for the
+  Unloading PRK). Both PRKs were checked in KIPIS: status Vykdomas, container on the PRK. A PRK
+  status read now also checks that the PRK names the container (`prkStatusFor`), and
+  "Vykdomas" counts as submitted.
+- [x] Track this BL → Playwright reads MSC's tracking page (cookies rejected, BL pasted, Enter)
+  and records the arrival or ETA (owner, 2026-12-08). Verified live: MEDUJW175452 discharged
+  2026-12-06. A fresh Chromium got 403 from MSC's TrackingInfo call in testing, but PortSystem's
+  own browser profile got through. If MSC starts refusing it, the check stops and asks for the
+  ETA to be typed; no workaround.
+- [ ] Hapag-Lloyd ETA: does Hapag send an arrival notice email? If so, add its parser.
+- [ ] Optional: apply for the MSC Track & Trace API (company onboarding) if Arrival Notices
+  prove late.
+- [x] BDK number per container on the Title Page (owner, 2026-12-08). It is read in KIPIS
+  (PTA → Susiję dokumentai → BDK → Kroviniai, read-only, `readBdkRefs`) by the Accept PTA click,
+  with no button of its own. Accept PTA now comes before the Title Page, and the Title Page
+  needs it for every container. Verified live on MEDUJW175452 (261204-004140-BDK/81, /299,
+  /313, /372).
+
+## KIPIS record mode — developer window  *(BUILT 2026-12-07, live)*
+*A way to build new automations from a demonstration (RULES.md Rule 5).* Decided with the owner
+2026-12-07: a switch-on recorder, not an always-on click log, in a separate developer window
+reached by a faint "dev" link in the dashboard's bottom-right corner. A recording is one
+**workflow** (name typed by the operator) through several KIPIS documents (PTA, PRK, PVZ, …, added
+as they come). **Only KIPIS is recorded and nothing is pre-made:** the email and paper parts of a
+workflow are described to Claude Code, which builds the whole workflow; no workflow definitions
+live in the app (a pre-seeded workflow with email/document stages was tried and removed the same
+day).
+Built:
+- `KIPIS_skills/recorder.js`: an in-page script on every KIPIS page (context init script) sends
+  clicks, field changes, Enter presses and a field map of each new page to the server through
+  `context.exposeBinding('__kipisRecord')` (`src/core/browser.js`), kept under the current
+  document, only while a recording runs. Each step: who did it (`you` / `auto`, from the guard's
+  automation flag), a suggested stable selector (the meaningful tail of a JSF id/name, a button's
+  value, else its label — generated `_idNNN` ids skipped; a selector matching several elements is
+  flagged), label, value and the data-table row. Pateikti / Anuliuoti clicks are marked HUMAN
+  ONLY. Password fields and anything on the login realm (`/auth/realms/`) are never stored.
+- Optional notes typed during the run ("container number is from the PTA").
+- Saved to `data/recordings/<time>_<workflow>.json` plus a `.md` (steps in order with their
+  document, then KIPIS page maps in the `PRK/maps` layout) on Stop. Local only; nothing is sent out.
+- `/dev.html` + `src/routes/devRoute.js` (`/dev/rec` + `/start`, `/doc`, `/doc/switch`, `/note`,
+  `/stop`, `/dev/recordings[/:id][?format=md]`).
+- Tested offline (headless Chromium, local page) and with a read-only list read on live KIPIS.
+
+**Workflows** are written up in `workflows/<name>.md`: the email part from the owner's description,
+the KIPIS part from the recording.
+- **Yara truck incoming non-EU** (`workflows/yara-truck-incoming-non-eu.md`, 2026-12-07,
+  *MAIL PART BUILT, live; KIPIS part by Claude Code through the step endpoint — to be proven on the
+  next truck*): ANT VARTU email from Ro-Ro dispatch → CMR number from the scanned CMR → Yara's
+  "PO … DOCS" email → Yara UK's invoice page cut out of the scan → reply to ANT VARTU with it
+  ("Prašau atspausdinti ir perduoti vairuotojui."); KIPIS: VZT, PRK, BDK (recorded, cleaned).
+  - `src/core/incomingTrucks.js` — store `data/incoming/trucks.json`, files in
+    `data/incoming/<id>/` (`dispatch__`, `client__`, `ours__`). Runs at every mail check (timer and
+    Check mail, from `gmailRoute.checkMail`), read-only on the mailbox; never fails the mail check.
+  - `src/core/ocr.ps1` — Windows' built-in OCR for the scans (CMR number, the "Invoice 10…" page).
+    Local, no new dependency, nothing leaves the PC.
+  - `src/core/titlePage.js` — the **Title Page** (PRAŠYMAS-PERKRAUTI PREKES), recreated from
+    `Y:\YARA\YARA\RO-RO ISKROV\AM į SANDELI IS UK - Gordej.doc` with pdf-lib + Verdana.
+  - `/incoming` routes (`src/routes/incomingRoute.js`); dashboard kind **Incoming** next to
+    Bagged / Bulk: the truck's VZT/PRK/BDK numbers, files by source, Title Page, reply with Send
+    (mail only on the operator's Send, SECURITY.md §5), Mark done / Reopen. A truck is done when the
+    reply is sent, all three numbers are in and the Title Page is made: green, at the bottom, kept.
+  - `POST /dev/kipis/step` (this PC only): one KIPIS step per call — `open` by number, `click`,
+    `fill`, `select`, `check`, `press`, `text` — under the KIPIS lock, inside `withAutomation()`,
+    every click/press through `assertNotPateikti()`. For Claude Code to drive the workflow. Send
+    non-ASCII selectors as a UTF-8 file body (`--data-binary @file`): Windows curl mangles `-d`.
+  - Backfilled 2026-12-07: truck MHO004//TO826 (LT 4503470820) caught by the scan, VZT/PRK typed,
+    BDK 261207-003365-BDK read from the PRK's Susiję dokumentai, Title Page made → done.
+  - **Goods names keep the market** (owner, 2026-12-07: "EE/LT/LV … specify which market the goods
+    are for"): the TAD drops it, so it is read by OCR from the CMR and Yara's scan and put in front
+    (`LT/LV ZEATREL 10L`, `EE/LT/LV MANCOZIN 5L`, `UA BRASITREL PRO 10L`). OCR cached in
+    `data/incoming/<id>/ocr.json`. A name typed in the dialog is kept.
+  - **PRK to the dispatch** (owner, 2026-12-07): Send email on the card / in the dialog, in the
+    loading trucks' email window. `POST /incoming/:id/prk-pdf` fetches the PRK PDF from KIPIS (KIPIS
+    lock) and keeps it with the truck; the draft (unloading request in the office's style, goods
+    with market, pallets, kg) is editable; Ro-Ro by default, KKT selectable; logged to
+    `data/dispatch_sent.jsonl`. The truck is done only after this email too. Card route: Gate, Docs,
+    Invoice, VZT, PRK, Email, BDK, Title Page.
+  - Open (owner): packaging PB vs PD; the LRN suffix `-03`; KIPIS receiver = CMR consignee?; the
+    dispatch email's wording (no earlier office email of this kind was found to copy).
+  - **KIPIS by Playwright** (owner, 2026-12-07: "you shouldn't be doing the VZT, Playwright
+    should"): `KIPIS_skills/Incoming/incomingKipis.js` + `steps.md`. The server fills the VZT,
+    then the PRK from the submitted VZT, up to Saugoti, in the shift tick (one KIPIS action per
+    tick, window free and quiet for a minute; statuses read every 3 min) or from the truck
+    window's **Fill in KIPIS now**. Read-back before each Saugoti (Rule 3); a missing value stops
+    with the reason (Rule 4); a stopped run is not retried by the timer, only by **Try again**
+    (Rule 6). Log `data/incoming_kipis.jsonl`. HS code editable per goods line. First run: LT
+    4503472855 → VZT 261207-006054-VZT (one stop on the HS dialog before any save, fixed).
+    BDK added the same day (non-EU, from the submitted PRK): LRN = plates, and if KIPIS says it
+    exists, plates-01, -02 … -09 (owner). First run MBY004//OD004: plates and -01 refused, -02
+    saved 261207-006350-BDK. Fixes from that run: a submitted PRK reads "Priimtas sprendimas"
+    (now counted as submitted); the Forminti dialog is shown by script (wait for it); BDK header
+    status ends at a tab (weekday, name followed); KIPIS's refusal wording kept on the truck.
+    Owner decisions: receiver = CMR consignee (box 2, not box 3
+    place of delivery); `Pavojingas` stays unticked for UN3082; **no net weight in KIPIS** (the
+    VZT gets gross and places only; 261207-006054-VZT still had net, submitted before the change).
+  - **Matching by number** (owner, 2026-12-07, truck LT 4503472855): every dispatch email with a
+    PDF (last 3 days) is OCR'd once (`seenDispatch`); a scan with a known truck's number adds its
+    PDFs to that truck whatever the subject ("RE: ANT VARTU 3"); an ANT VARTU email with a new
+    number starts a truck. Yara's documents: only an email with PDFs counts (a "YARA VITA 2026"
+    email that only mentioned the number was taken, which also marked the truck EU by mistake).
+- **Yara truck incoming EU** (`workflows/yara-truck-incoming-eu.md`, 2026-12-07, *BUILT on the
+  same code, not yet seen on a real truck*): the non-EU workflow without the invoice reply to ANT
+  VARTU, without `BDK` in the PRK's Kita procedūra and without the BDK. `eu` on the truck: set
+  from the TAD sender's country (EU member → EU), or EU when Yara's documents have no TAD;
+  switchable in the truck window (Goods: Non-EU / EU, kept as `euByHand`). Done = VZT + PRK + PRK
+  email + Title Page; card route Gate, Docs, VZT, PRK, Email, Title Page; the Title Page leaves
+  out the „N“-statusas line; the reply endpoints refuse an EU truck. With no TAD the goods are read
+  from Yara's packing list (text) + pallets from the CMR scan (OCR). First case the same day: LT
+  4503492130, Yara Vlaardingen (NL) → Yara Suomi GEE Klaipėda, caught as EU; its VZT
+  261207-005466-VZT filled by Claude Code through the step endpoint up to Saugoti (cargo status
+  `C`, no procedure, CMR values), submitted by the owner; PRK 261207-005499-PRK filled from it
+  the same way, Kita procedūra empty, up to Saugoti; PRK email sent to Ro-Ro 14:27 → done. Fixed:
+  the incoming email opened on the terminal left from the last loading-truck email (KKT); it now
+  always opens on Ro-Ro.
+  - Weight was wrong (CMR goods line 1944 without the 36 kg pallets line; owner: take weights
+    from the packing list): PRK and VZT annulled by the owner, redone with 1990 gross / 1872 net
+    (VZT 261207-005676-VZT, PRK 261207-005712-PRK). The dispatch email now counts only if it
+    carried the truck's current PRK: a redone PRK makes the truck ask for "Send the corrected
+    PRK" (subject "PATAISYTA – …", names the annulled PRK); earlier sends kept in
+    `dispatchEarlier` and shown greyed in the truck window. SECURITY.md §5: once per PRK.
+    Corrected PRK sent 14:40 → truck done. Goods weight/pallets are now editable through
+  `POST /incoming/:id` (`items[i].gross/packages`). Fixed in `/dev/kipis/step`: the option
+  matcher collapsed the letter "s" instead of whitespace (`/s+/` → `/\s+/`).
+  - Open (owner): the goods name (packing list vs CMR) and HS code for EU goods; the VZT cargo procedure
+    block for EU goods (no transit MRN); what, if anything, replaces the „N“-statusas line.
+
+**Planned workflow — Konteinerio pergabenimas** (container transfer between terminals; owner,
+2026-12-07): find the PTA number, shipping/cargo documents and truck plates in the email → accept
+the PTA in KIPIS → PRK for loading onto a flatrack at Smeltė/KKT → PRK numbers to customs for
+confirmation → title page on our template → notify our terminal of the incoming containers →
+plates and containers in a separate dashboard window. The owner records the KIPIS part; the rest
+is built with Claude Code. Open when building: whether accepting a PTA may be automated (RULES.md
+has no PTA rule yet), recipients, the template's location; mail is human-pressed (SECURITY.md §5).
 
 ## HELM AG stock ledger  *(BUILT 2026-11-18 — needs a server restart to go live; D14)*
 *What came in and went out per vessel / B/L / product / packing for HELM AG, **by documents**

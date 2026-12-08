@@ -18,6 +18,11 @@ These four are the main daily documents. Rarer document types come later.
 
 ## How a document type gets built
 
+0. **Or record it by hand.** The dashboard's faint "dev" link (bottom right) opens the developer
+   window. Type the workflow name, add each KIPIS document as you reach it (PTA, PRK, PVZ…) and
+   do the work in the KIPIS window. `recorder.js` keeps the steps with stable selectors and page
+   maps under their document in `data/recordings/` (`.json` + `.md`) — the raw material for
+   steps 2–3. Only KIPIS is recorded; a workflow's email parts are described to Claude Code.
 1. **Drive it with the Claude Code skill.** `/kipis-fill` opens KIPIS with Playwright and fills
    the document interactively, consulting RULES.md first.
 2. **Record every step** (page, selector, action, value) into that document's `steps.md`.

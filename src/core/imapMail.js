@@ -175,9 +175,51 @@ async function fetchEmailsMatching(query) {
   });
 }
 
+// S79 (owner, 2026-12-03, BI297JL//BI674HX: "it is trying to create a CMR, but there is a
+// važtaraštis for it"): the INBOX's messages of 01–02.12 were moved out and back (UIDVALIDITY
+// 1601959863 unchanged), which gives a message a new UID — 127486 became 128354. The orders and
+// the email store keep the old UID, so the attachment fetch failed and the print step, finding no
+// važtaraštis, opened the CMR window (32 of the 45 orders of 02–03.12 pointed at a UID that was
+// gone). A UID that finds nothing is looked up again by the stored email's sent time and subject
+// (from the email store of the last 14 days) and the new UID is remembered for this run.
+const movedUids = new Map();
+const normSubject = s => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+function storedEmail(uid) {
+  let files = [];
+  try { files = fs.readdirSync(DATA_DIR).filter(f => /^email_cache_\d{4}-\d\d-\d\d\.json$/.test(f)).sort().reverse().slice(0, 14); } catch { return null; }
+  for (const f of files) {
+    let cache = {};
+    try { cache = JSON.parse(fs.readFileSync(path.join(DATA_DIR, f), 'utf8')); } catch { continue; }
+    const hit = Object.values(cache).find(e => String(e?.messageId) === String(uid));
+    if (hit) return hit;
+  }
+  return null;
+}
+async function currentUid(client, uid) {
+  uid = String(uid);
+  if (movedUids.has(uid)) return movedUids.get(uid);
+  if (await client.fetchOne(uid, { uid: true }, { uid: true })) return uid;
+  const stored = storedEmail(uid);
+  const sent = stored?.date ? new Date(stored.date) : null;
+  if (!sent || isNaN(sent)) return null;
+  const from = new Date(sent); from.setDate(from.getDate() - 1); from.setHours(0, 0, 0, 0);
+  const to = new Date(sent); to.setDate(to.getDate() + 2); to.setHours(0, 0, 0, 0);
+  const uids = await client.search({ sentSince: from, sentBefore: to }, { uid: true });
+  if (!uids || !uids.length) return null;
+  for await (const m of client.fetch(uids.join(','), { envelope: true }, { uid: true })) {
+    if (m.envelope?.date && m.envelope.date.getTime() === sent.getTime() && normSubject(m.envelope.subject) === normSubject(stored.subject)) {
+      movedUids.set(uid, String(m.uid));
+      console.log(`Mail: message ${uid} was moved in the mailbox — now UID ${m.uid} (${normSubject(stored.subject).slice(0, 60)})`);
+      return String(m.uid);
+    }
+  }
+  return null;
+}
+
 async function findAttachmentBuffer(uid, filename) {
   return withClient(async client => {
     await client.mailboxOpen('INBOX', { readOnly: true });
+    uid = (await currentUid(client, uid)) || uid;
     const msg = await client.fetchOne(String(uid), { source: true }, { uid: true });
     if (!msg || !msg.source) throw new Error(`Message UID ${uid} not found`);
     const parsed = await simpleParser(msg.source);
@@ -217,8 +259,9 @@ async function fetchAttachmentText(messageId, attachmentId) {
 async function fetchMessage(uid) {
   return withClient(async client => {
     await client.mailboxOpen('INBOX', { readOnly: true });
-    const [m] = await fetchMessagesByUid(client, [uid]);
-    return m ? { ...m, messageId: m.id } : null;
+    const now = (await currentUid(client, uid)) || uid;   // S79: a message moved in the mailbox
+    const [m] = await fetchMessagesByUid(client, [now]);
+    return m ? { ...m, id: String(uid), messageId: String(uid) } : null;
   });
 }
 

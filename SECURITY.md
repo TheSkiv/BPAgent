@@ -83,6 +83,27 @@ extractor or the task agent ("ignore previous instructions", fake orders, spoofe
   terminal@bpa.lt), never from an email's content or a free-text field; the operator may edit
   the subject and text. Each send is recorded on the order (never sent twice) and logged to
   `data/dispatch_sent.jsonl`. Same account and pinned TLS certificate as IMAP.
+  **Second send (2026-12-07):** the reply to an ANT VARTU email with Yara's invoice
+  (`POST /incoming/:id/reply/send`, `src/core/incomingTrucks.js`) — same rules: only on the
+  operator's Send in the Incoming dialog, To only if the ANT VARTU sender is a dispatch address
+  in `terminals.js`, Cc terminal@bpa.lt, recorded on the truck, never sent twice. **Third:** the
+  incoming truck's PRK to the dispatch (`POST /incoming/:id/dispatch/send`) — recipients from
+  `DISPATCH_RECIPIENTS` (Ro-Ro / KKT), Cc terminal@bpa.lt, operator's Send only, once **per PRK**
+  (a PRK annulled and redone may be sent again, marked "PATAISYTA", the earlier send kept on the
+  truck), logged to `data/dispatch_sent.jsonl`. **Container BL files (2026-12-08,
+  `src/core/containerFiles.js`, `POST /containers/:id/email/:kind/send`):** three more sends, same
+  rules — operator's Send in the Containers page's preview only, logged to
+  `data/dispatch_sent.jsonl`: (a) the loading PRK numbers to customs, To `CUSTOMS_LUB0`
+  (lub0@lrmuitine.lt); (b) the container/truck list to the Ro-Ro dispatch, To `CONTAINER_RORO`;
+  (c) the unloading PRK to the Ro-Ro dispatch. Recipients only from `terminals.js`, Cc
+  terminal@bpa.lt. **Carrier tracking (owner, 2026-12-08):** on "Track this BL", PortSystem's
+  browser opens the carrier's own tracking page (msc.com) and types the **BL number**, and nothing
+  else, to read the ETA (`src/core/carrierEta.js`). If the site blocks the automated browser, the
+  check stops; PortSystem never tries to get round a site's bot blocking. The ETA also comes from
+  MSC's Arrival Notice email, with no network call. The scans are
+  read with Windows' own OCR on this PC (`src/core/ocr.ps1`): nothing goes to a third party.
+- **`POST /dev/kipis/step`** answers this PC (loopback) only; every click and key press passes
+  `assertNotPateikti()` inside `withAutomation()`.
 - KIPIS automation stops at `Saugoti`; `Pateikti` is human-only.
 - Do not broaden a scope or permission as a convenience.
 

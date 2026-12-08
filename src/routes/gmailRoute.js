@@ -55,6 +55,63 @@ function laterDayFor(plates, from) {
   return days.length === 1 ? days[0] : null;
 }
 
+// Owner, 2026-12-02: "if we have an email sent today for an order from yesterday it should
+// automatically be moved to today." The "From yesterday → today" button, done by the intake: an
+// email sent today (no later day of its own) from the same company names a truck of yesterday
+// that is still open, and nothing open today shares a plate with it. That truck is taken to
+// today: yesterday's record is cancelled, and this email's order becomes today's, with yesterday's
+// details where the new email leaves them out and its PRK draft (Ruošiamas) carried along.
+// Left alone (as before): a submitted PRK, a draft whose plates differ from the email's, a
+// truck from KIPIS, an email from an earlier day, more than one match, and senders that are not
+// confirmed (senders are spoofable — SECURITY.md; the operator still has the button).
+// Returns the `released` object the intake carries (as a truck off the waiting list), or null.
+function autoFromYesterday(order, email) {
+  if (!isConfirmed(email.from)) return null;
+  const sent = email.date ? new Date(email.date) : null;
+  if (!sent || isNaN(sent) || todayString(sent) !== todayString()) return null;
+  const dom = s => ((String(s || '').match(/<([^>]+)>/) || [, s || ''])[1].split('@')[1] || '').trim().toLowerCase();
+  const norm = p => String(p).replace(/[^\p{L}\d]/gu, '').toLowerCase();
+  const mine = order.plates.map(norm).filter(Boolean);
+  const d = dom(email.from);
+  if (!d || !mine.length) return null;
+  const about = o => !orderStore.CLOSED_STATES.includes(o.state) && dom(o.email?.from) === d
+    && String(o.plate || '').split(/\/+/).map(norm).some(p => mine.includes(p));
+  if (orderStore.listOrders(orderStore.daysAgo(0)).some(about)) return null;
+  const hits = orderStore.previousDays().flatMap(day => orderStore.listOrders(day)).filter(about);
+  if (hits.length !== 1) return null;
+  const o = hits[0];
+  if (o.email?.from === 'KIPIS' || String(o.email?.messageId || '') === String(email.id || '')) return null;
+  const prkDraft = o.docs?.PRK?.number && o.state === 'drafted' && /ruošiamas/i.test(o.docs.PRK.status || '');
+  if (o.docs?.PRK?.number && !prkDraft) return null;
+  const theirs = String(o.plate || '').split(/\/+/).map(norm).filter(Boolean);
+  if (prkDraft && mine.join('') !== theirs.join('')) return null;   // the draft holds the old plates
+
+  // What the new email leaves out comes from yesterday's truck (a "it comes today" note often
+  // names only the plate).
+  const { excelRow } = require('../core/dispatchEmail');
+  const row = excelRow(orderStore.dateOf(o.id), o.plateNorm) || {};
+  if (!order.cargo) { order.cargo = o.cargo || ''; order.bulk = !!o.bulk; }
+  if (!order.weight && !order.bulk) order.weight = o.weight || '';
+  if (!order.driver) order.driver = row.Driver || '';
+  if (!order.unloading) order.unloading = o.unloading || '';
+
+  const was = o.state, gatePass = gatePassOf(o);
+  orderStore.setState(o.id, 'cancelled', { actor: 'intake', detail: `taken to today (${todayString()}) — "${email.subject}" of ${formatReceived(email.date)} is about it; ${prkDraft ? `its PRK draft ${o.docs.PRK.number} goes with it` : "filed again through today's intake"}` });
+  console.log(`From yesterday: ${o.plate} (${o.id}) taken to today automatically — "${email.subject}" was sent today`);
+  return { auto: true, fromYesterday: o.id, date: orderStore.dateOf(o.id), restore: was,
+    ...(prkDraft ? { prk: { number: o.docs.PRK.number, status: o.docs.PRK.status }, loadsFrom: o.loadsFrom || null } : {}),
+    ...gatePass };
+}
+
+// A gate pass already ordered for a truck of yesterday (its dispatch email sent, state
+// gate_pass_ordered): taken to today with it, so today's order waits for the loaded weight as
+// yesterday's did, and the email is not sent again (owner, 2026-12-02, KTB031//TO224 rolled back
+// to ready on To today and its weight could not be entered).
+function gatePassOf(o) {
+  if (!o.dispatchSent && o.state !== 'gate_pass_ordered') return {};
+  return { gatePass: { dispatchSent: o.dispatchSent || null, ordered: o.state === 'gate_pass_ordered' } };
+}
+
 // The same truck, from the same email, on another day's record that still has PortSystem's own
 // Ruošiamas draft: that draft is this order's — no second PRK (owner, 2026-11-30: BAU52524//BAURA27
 // was moved from Friday to Monday, Friday's draft 261127-004516-PRK stayed on the cancelled Friday
@@ -197,6 +254,15 @@ function loadDay(plates, email, now = new Date()) {
     }
   });
   if (!days.size) keep(datesAt(String(email.subject || '').trim(), now));   // "… DAP  2026-11-30"
+  // A loading line with a date, a time allowed after it, anywhere in the email's own text (owner,
+  // 2026-11-30, MA3908//A396H: Linas Agro's "Numatomas transporto atvykimo laikas pakrovai:
+  // 2026-12-01 09:00" sits above the plates, so the truck went on today's list). Decided by the
+  // owner knowing that 3 of that day's 6 such trucks came a day early: those go "To today" by hand.
+  if (!days.size) {
+    for (const l of `${email.subject || ''}\n${newPart(email.body)}`.split('\n')) {
+      if (LOADING.test(l)) keep(datesAt(l.trim().replace(/\s+\d{1,2}:\d{2}(?::\d{2})?$/, ''), now));
+    }
+  }
   if (days.size) {
     const later = [...days];
     return later.length === 1 && later[0] > today ? later[0] : null;
@@ -939,8 +1005,13 @@ async function pollAndProcessEmails({ max, query }) {
           heldPlates.push(`${plate} → ${forDay}`);
           heldNow++;
         }
+        // A truck of yesterday this email of today is about comes to today (owner, 2026-12-02).
+        if (!forDay && !order.released) {
+          const moved = autoFromYesterday(order, email);
+          if (moved) order.released = moved;
+        }
 
-        const fix = plateCorrectionFor(order.plates, email.from, forDay ? [forDay] : undefined);
+        const fix =plateCorrectionFor(order.plates, email.from, forDay ? [forDay] : undefined);
         if (fix) {
           const r = applyPlateChange(fix.id, plate, { actor: 'email', why: `"${email.subject}"` });
           if (r.error) {
@@ -1017,7 +1088,9 @@ async function pollAndProcessEmails({ max, query }) {
           }
           // S55: where it unloads — from the model, else a labelled place in the email / attachments.
           if (tracked && order.released && !(tracked.history || []).some(h => /waited for its day/.test(h.detail || ''))) {
-            orderStore.setState(tracked.id, tracked.state, { actor: 'intake', detail: order.released.fromYesterday
+            orderStore.setState(tracked.id, tracked.state, { actor: 'intake', detail: order.released.auto
+              ? `waited for its day: taken from ${order.released.fromYesterday} to today automatically — this email of ${formatReceived(email.date)} is about that truck`
+              : order.released.fromYesterday
               ? `waited for its day: taken from ${order.released.fromYesterday} to today by the operator (email of ${formatReceived(email.date)})`
               : `waited for its day: the email of ${formatReceived(email.date)} gives ${order.released.date}${order.released.changedFrom ? `; the sender changed ${order.released.changedFrom} to ${plate}` : ''}` });
           }
@@ -1027,17 +1100,29 @@ async function pollAndProcessEmails({ max, query }) {
           // that same draft and waits for Pateikti — no second PRK is filed.
           const carriedPrk = order.released?.prk;
           if (tracked && carriedPrk?.number && !tracked.docs?.PRK?.number) {
-            orderStore.attachDocument(tracked.id, { type: 'PRK', number: carriedPrk.number, status: carriedPrk.status || 'Ruošiamas' }, { actor: 'operator' });
+            orderStore.attachDocument(tracked.id, { type: 'PRK', number: carriedPrk.number, status: carriedPrk.status || 'Ruošiamas' }, { actor: order.released.auto ? 'intake' : 'operator' });
             if (order.released.loadsFrom && !tracked.loadsFrom) orderStore.setLoadsFrom(tracked.id, order.released.loadsFrom);
-            orderStore.setState(tracked.id, 'drafted', { actor: 'operator', detail: `PRK draft saved (Saugoti): ${carriedPrk.number} — carried from ${order.released.fromYesterday || order.released.from} with it; waiting for Pateikti` });
+            orderStore.setState(tracked.id, 'drafted', { actor: order.released.auto ? 'intake' : 'operator', detail: `PRK draft saved (Saugoti): ${carriedPrk.number} — carried from ${order.released.fromYesterday || order.released.from} with it; waiting for Pateikti` });
             if (!orderStore.isFuture(tracked.id)) require('../core/doneTracker').markDone(plate);
+          }
+          const gp = order.released?.gatePass;
+          if (tracked && gp) {
+            const from = order.released.fromYesterday || order.released.from;
+            if (gp.dispatchSent) orderStore.carryDispatchSent(tracked.id, gp.dispatchSent, from);
+            if (gp.ordered && !tracked.docs?.PRK?.number && ['ready', 'needs_human', 'received', 'failed'].includes(tracked.state)) {
+              orderStore.setState(tracked.id, 'gate_pass_ordered', { actor: 'intake', detail: `gate pass ordered on ${from} — carried with it; PRK after the weight` });
+              Object.assign(tracked, orderStore.getOrder(tracked.id));
+            }
           }
           // Only a confirmed sender's email may replace another truck (senders are spoofable).
           if (tracked && isConfirmed(email.from)) replaceSwappedTrucks(tracked, email);
         } catch (err) {
           result.status     = 'error';
           result.skipReason = err.message;
-          if (order.released) saveHeld([...loadHeld(), order.released]);   // not lost: tried again at the next check
+          if (order.released?.auto) {
+            // Taken automatically and not saved today: yesterday's record opens again as it was.
+            orderStore.setState(order.released.fromYesterday, order.released.restore, { actor: 'intake', detail: `not taken to today after all — ${err.message}` });
+          } else if (order.released) saveHeld([...loadHeld(), order.released]);   // not lost: tried again at the next check
         }
       }
 
@@ -1086,6 +1171,10 @@ async function checkMail({ max = 100, query = 'in:inbox', by = 'button' } = {}) 
   pollInProgress = true;
   try {
     const result = await pollAndProcessEmails({ max, query });
+    // Incoming trucks (ANT VARTU → Yara's documents): never fails the mail check.
+    try { await require('../core/incomingTrucks').scan(); } catch (err) { console.error('Incoming trucks:', err.message); }
+    // Container BL files (BL, containers, plates, PTA from the carrier): never fails the mail check.
+    try { await require('../core/containerFiles').scan(); } catch (err) { console.error('Container files:', err.message); }
     lastCheck = { at: new Date().toISOString(), by, summary: result.summary };
     return result;
   } catch (err) {
@@ -1167,9 +1256,10 @@ router.post('/yesterday/today', async (req, res) => {
     // The draft's loading data goes with it (vessel, lot, owner, gross kg): the dispatch email,
     // the terminal's routing and the weight checks read it (MLL365//RZ815, 2026-11-26: today's
     // record had the draft but no vessel).
-    ...(prkDraft ? { prk: { number: o.docs.PRK.number, status: o.docs.PRK.status }, loadsFrom: o.loadsFrom || null } : {}) });
+    ...(prkDraft ? { prk: { number: o.docs.PRK.number, status: o.docs.PRK.status }, loadsFrom: o.loadsFrom || null } : {}),
+    ...gatePassOf(o) });
   saveHeld(held);
-  orderStore.setState(o.id, 'cancelled', { actor: 'operator', detail: `taken to today (${todayString()}) — it called; ${prkDraft ? `its PRK draft ${o.docs.PRK.number} goes with it` : "filed again through today's intake"}` });
+  orderStore.setState(o.id, 'cancelled', { actor: 'operator', detail: `taken to today (${todayString()}) — it called; ${prkDraft ? `its PRK draft ${o.docs.PRK.number} goes with it` : gatePassOf(o).gatePass ? 'its ordered gate pass goes with it' : "filed again through today's intake"}` });
   console.log(`From yesterday: ${o.plate} (${o.id}) taken to today by the operator — on today's list at the next mail check`);
   res.json({ ok: true });
 });
@@ -1185,3 +1275,4 @@ module.exports.handOnDraftOfSameEmail = handOnDraftOfSameEmail;
 module.exports.newPart = newPart;
 module.exports.holdTruck = holdTruck;
 module.exports.laterDayFor = laterDayFor;
+module.exports.autoFromYesterday = autoFromYesterday;

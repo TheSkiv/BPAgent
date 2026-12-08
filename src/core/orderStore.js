@@ -118,8 +118,76 @@ function ensureOrder({ plate, cargo, weight, bulk, grossWeight, sender, received
 // A record taken to another day (today, or a later day — S64c) whose PRK draft went with it: the
 // order it went to owns that draft. setState writes the note as "drafted → cancelled — taken to
 // …", so the test is not anchored to the start (it was, and never matched — 2026-11-24, KTU519).
+// moveToDay writes "its PRK <n> goes with it" (a submitted PRK, not only a draft) — same meaning.
 const handedOnDraft = o => o.state === 'cancelled' && (o.history || []).some(h =>
-  /(^|— )taken to (today|\d{4}-\d\d-\d\d)/.test(h.detail || '') && /PRK draft .* goes with it/.test(h.detail || ''));
+  /(^|— )taken to (today|\d{4}-\d\d-\d\d)/.test(h.detail || '') && /PRK (draft )?\S+ goes with it/.test(h.detail || ''));
+
+// Owner, 2026-12-02 (MML748, MML743 moved to tomorrow after Pateikti): "Move to tomorrow" in the
+// dispatch email. The truck — with its PRK, sent email, loading data and history — becomes a record
+// of `day` (a new id, since the id names the file); the old record is cancelled with the note
+// handedOnDraft reads, so the KIPIS sync, the filing check and the cleanup follow the PRK to the
+// new record. Returns { order } (the new record) or { error }.
+function moveToDay(id, day, { actor = 'operator', detail = '' } = {}) {
+  const from = dateOf(id);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day || '') || day === from) return { error: `Not another day: ${day}` };
+  const src = getOrder(id, from);
+  if (!src) return { error: 'Order not found' };
+  if (CLOSED_STATES.includes(src.state)) return { error: `${src.plate} is already ${src.state}.` };
+  const db = load(day);
+  if (db.orders.some(o => isPlateOf(o, src.plateNorm) && !CLOSED_STATES.includes(o.state))) {
+    return { error: `${src.plate} already has an open order on ${day}.` };
+  }
+  db.seq += 1;
+  const order = JSON.parse(JSON.stringify(src));
+  order.id = `${day}-${String(db.seq).padStart(3, '0')}`;
+  logHistory(order, actor, 'moved', `taken from ${src.id} (${from}) to ${day}${detail ? ' — ' + detail : ''}`);
+  db.orders.push(order);
+  save(db, day);
+  const n = src.docs?.PRK?.number;
+  setState(src.id, 'cancelled', { actor, date: from, detail: `taken to ${day} (${order.id}) — ${n ? `its PRK ${n} goes with it` : 'the record goes with it'}${detail ? '; ' + detail : ''}` });
+  return { order };
+}
+
+// S78 (owner, 2026-12-03, BI297JL//BI674HX: "was doubled, I cancelled one, but now the other one
+// doesn't see KIPIS status"): one truck read twice — two records, two PRKs. The operator cancelled
+// one, then pressed Pateikti on that one's PRK; the record left kept its own stale draft and never
+// saw the submitted PRK. A record cancelled by hand whose PRK is submitted or loaded hands it to the
+// one open record of the same plate left (yesterday, today, later days), with the note moveToDay
+// writes, so handedOnDraft, the sync and the cleanup follow it there. If the twin has our own
+// Ruošiamas draft, that draft becomes `ourDraft` and the sweep deletes it (Rule 7). Only an
+// unambiguous case: one twin, not being filed, not waiting for sender confirmation, and no PRK of
+// its own other than our unsubmitted draft. A Ruošiamas PRK is never handed on — a draft on a
+// cancelled record is left to the cleanup. Returns { twin, draft } or { skipped }.
+const PRK_HANDED = /^(pateiktas|patvirtintas|atliktas|u[žz]baigtas)/i;
+function handPrkToTwin(id, { status } = {}) {
+  const src = getOrder(id, dateOf(id));
+  const n = src?.docs?.PRK?.number;
+  if (!src || src.state !== 'cancelled' || !n || handedOnDraft(src)) return { skipped: 'no PRK to hand on' };
+  if (!(src.history || []).some(h => /cancelled by hand/.test(h.detail || ''))) return { skipped: 'not cancelled by hand' };
+  const st = String(status || src.docs.PRK.status || '').split('\n')[0].trim();
+  if (!PRK_HANDED.test(st)) return { skipped: `PRK ${n} is ${st || 'not submitted'}` };
+  const twins = workDays().flatMap(d => listOrders(d))
+    .filter(o => o.id !== src.id && isPlateOf(o, src.plateNorm) && !CLOSED_STATES.includes(o.state));
+  if (twins.length !== 1) return { skipped: `${twins.length} open records of ${src.plate}` };
+  const twin = twins[0];
+  if (['filing', 'needs_human'].includes(twin.state)) return { skipped: `${twin.id} is ${twin.state}` };
+  const own = twin.docs?.PRK?.number;
+  const ourDraft = !!own && /^ruošiamas/i.test(twin.docs.PRK.status || '')
+    && (twin.history || []).some(h => /PRK draft saved/.test(h.detail || '') && (h.detail || '').includes(own));
+  if (own && own !== n && !ourDraft) return { skipped: `${twin.id} has its own PRK ${own}` };
+
+  const day = dateOf(src.id);
+  const db = load(day);
+  const rec = db.orders.find(o => o.id === src.id);
+  logHistory(rec, 'operator', 'state', `duplicate of ${twin.id} — taken to ${dateOf(twin.id)} (${twin.id}) — its PRK ${n} goes with it`);
+  save(db, day);
+  if (own && own !== n) supersedeDraft(twin.id, { number: n, status: st }, { actor: 'kipis' });
+  else attachDocument(twin.id, { type: 'PRK', number: n, status: st }, { actor: 'kipis' });
+  if (!['submitted', 'verified', 'gate_pass_ordered', 'to_print'].includes(twin.state)) {
+    setState(twin.id, 'submitted', { actor: 'kipis', detail: `PRK ${n} (${st}) from the cancelled duplicate ${src.id}${own && own !== n ? `; our draft ${own} goes` : ''}` });
+  }
+  return { twin: getOrder(twin.id, dateOf(twin.id)), draft: own && own !== n ? own : null };
+}
 
 // Days after today that already have orders (trucks whose email gives a later day), oldest first.
 function futureDays() {
@@ -437,6 +505,19 @@ function setLoadsFrom(id, loadsFrom, { date } = {}) {
   return order;
 }
 
+// A dispatch email sent for another record of this truck (yesterday's, taken to today), carried
+// onto this one so it is not sent twice and the truck stays at its step (KTB031//TO224, 2026-12-02).
+function carryDispatchSent(id, info, from, { date } = {}) {
+  date = date || dateOf(id);
+  const db    = load(date);
+  const order = db.orders.find(o => o.id === id);
+  if (!order || order.dispatchSent) return order || null;
+  order.dispatchSent = info;
+  logHistory(order, 'intake', 'dispatch email', `carried from ${from}: sent ${String(info.at || '').slice(0, 16).replace('T', ' ')} UTC to ${(info.to || []).join(', ')} (${String(info.terminal || '').toUpperCase()})`);
+  save(db, date);
+  return order;
+}
+
 // The dispatch email the operator sent from the dashboard (A19) — { at, terminal, to, prk,
 // subject } — so it is never sent twice.
 function setDispatchSent(id, info, { date } = {}) {
@@ -720,7 +801,7 @@ module.exports = {
   ensureOrder, listOrders, getOrder, findByPlate, activeOrderForPlate,
   setState, attachDocument, syncFromExcel, queueAndDone, normalizePlate,
   pendingConfirmations, approveOrder, rejectOrder, applyToMessage, applyToSender,
-  nextReadyNonBulk, updateOrderFields, setUnloading, changePlate, plateAmendResult, markWeightAmend, weightAmendResult, prkNumbersFiled, supersedeDraft, setOurDraftStatus, setLoadsFrom, pendingReleaseKg, setDispatchSent, setPrkPdfFetched, setPrkFacts,
+  nextReadyNonBulk, updateOrderFields, setUnloading, changePlate, plateAmendResult, markWeightAmend, weightAmendResult, prkNumbersFiled, supersedeDraft, setOurDraftStatus, setLoadsFrom, pendingReleaseKg, setDispatchSent, carryDispatchSent, setPrkPdfFetched, setPrkFacts,
   markFailure, requeue, AUTO_RETRY_LIMIT, dateOf, daysAgo, setPrinted, isFileable, missingForPrk, setLoadedWeight,
-  futureDays, listFuture, workDays, previousDays, isFuture, handedOnDraft,
+  futureDays, listFuture, workDays, previousDays, isFuture, handedOnDraft, moveToDay, handPrkToTwin,
 };

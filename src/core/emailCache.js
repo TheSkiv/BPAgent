@@ -41,6 +41,16 @@ function findByMessageId(messageId, date) {
     const hit = Object.values(loadCache(d)).find(e => String(e.messageId) === String(messageId));
     if (hit) return hit;
   }
+  // S81 (owner, 2026-12-04, NGH350//GM923: "the Vaztarastis wasn't saved"): a truck whose email
+  // gives a later day lives in that day's file (2026-12-07), but its email is stored on the day it
+  // came (2026-12-04) — three days off, so its važtaraštis was not found and Print offered a CMR.
+  // Any stored day of the last 14 is looked in, newest first.
+  let files = [];
+  try { files = fs.readdirSync(path.dirname(cachePath())).filter(n => /^email_cache_\d{4}-\d\d-\d\d\.json$/.test(n)).sort().reverse().slice(0, 14); } catch { return null; }
+  for (const n of files) {
+    const hit = Object.values(loadCache(n.slice(12, 22))).find(e => String(e.messageId) === String(messageId));
+    if (hit) return hit;
+  }
   return null;
 }
 
