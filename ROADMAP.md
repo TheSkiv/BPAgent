@@ -561,6 +561,11 @@ Send and the KIPIS MFA code.
 - [~] **S14. Clean-up.** Legacy `POST /run` removed 2026-11-11. Still open: file from the order
   record instead of the Excel row.
 - [ ] **S15. Browser login for staff (D5).**
+- [x] **S77. Business data out of git (owner's decision, 2026-12-08).** The repo is being cloned
+  on another PC for the website build. `config/*` (except `cargo_synonyms.json`),
+  `Instructions/` and `.claude/settings.local.json` are now git-ignored and were stripped from
+  the 10 commits not yet pushed. They stay on this PC; copy them by hand to another machine.
+  Versions pushed up to 2026-11-13 are still in GitHub history.
 
 #### Found in the live run of 2026-11-19
 - [x] **"Ats.:" replies are the same thread — fixed 2026-11-19 (needs a server restart).**

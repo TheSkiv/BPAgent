@@ -8,3 +8,11 @@ data/
 downloads/
 server.log
 server.err
+
+# Business data: customers, senders, releases, lots, internal endpoints. Kept on this PC only;
+# copy by hand to another machine (decision 2026-12-08). cargo_synonyms.json stays tracked.
+config/*
+!config/cargo_synonyms.json
+Instructions/
+.claude/settings.local.json
+.claude/worktrees/
